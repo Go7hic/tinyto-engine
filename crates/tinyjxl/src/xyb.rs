@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn root_bias_matches_cbrt() {
-        assert_eq!(ROOT_BIAS, BIAS.cbrt());
+        assert_eq!(ROOT_BIAS, f64::from(BIAS).cbrt() as f32);
     }
 
     #[test]
@@ -265,7 +265,7 @@ mod tests {
         for i in 0..10_000 {
             let x = BIAS + (i as f32 / 9999.0) * 1.5;
             let got = fast_cbrt(x);
-            let expected = x.cbrt();
+            let expected = f64::from(x).cbrt() as f32;
             let ulp = got.to_bits().abs_diff(expected.to_bits());
             max_ulp = max_ulp.max(ulp);
         }
