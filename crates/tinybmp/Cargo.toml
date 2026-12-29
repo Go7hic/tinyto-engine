@@ -1,0 +1,11 @@
+[package]
+name = "tinybmp"
+description = "Pure-Rust Windows/OS2 BMP reader and lossless PNG converter"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+tinypng = { path = "../tinypng", default-features = false }
+rgb = { version = "0.8.53", default-features = false }

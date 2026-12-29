@@ -1,0 +1,13 @@
+[package]
+name = "tinymedia-hevc"
+version.workspace = true
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+ssimulacra2 = "0.5.1"
+
+[[bin]]
+name = "tinymedia-native"
+path = "src/main.rs"

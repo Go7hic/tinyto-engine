@@ -1,0 +1,152 @@
+diff --git a/src/plan.rs b/src/plan.rs
+index 2ea5529..15e1556 100644
+--- a/src/plan.rs
++++ b/src/plan.rs
+@@ -406,6 +406,38 @@ const FULL_AREA: usize = 40_000;
+ /// Most local tables tried per frame.
+ const LOCAL_MAX_TRIES: usize = 5;
+ 
++/// A large-frame polish is one sequential probe, limited to four million source
++/// pixels. Reject rich individual frames before allocating trial workspaces.
++pub(crate) fn large_local_candidate(analysis: &Analysis) -> bool {
++    let pixels = analysis.width * analysis.height;
++    let frames = analysis.frames();
++    if pixels <= TRIAL_AREA
++        || frames < 2
++        || pixels.saturating_mul(frames) > 4_000_000
++        || analysis.rgb.len() > 1 + LOCAL_MAX_COLOURS * frames
++    {
++        return false;
++    }
++    let mut seen = vec![0u8; analysis.rgb.len()];
++    for (t, ids) in analysis.ids.iter().enumerate() {
++        let tag = t as u8 + 1;
++        let mut distinct = 0;
++        for &id in ids.iter() {
++            if id != 0 && seen[id as usize] != tag {
++                seen[id as usize] = tag;
++                distinct += 1;
++                if distinct > LOCAL_MAX_COLOURS {
++                    return false;
++                }
++            }
++        }
++        if distinct < 2 {
++            return false;
++        }
++    }
++    true
++}
++
+ /// Retained indices, packed data and palettes for every table in one fast frame's trial.
+ pub(crate) fn fast_trial_storage(pixels: u64) -> u64 {
+     if pixels > FULL_AREA as u64 && pixels <= FOUR_TRIAL_CANVAS as u64 {
+@@ -1170,7 +1202,7 @@ fn encode_once_priced<const REUSE_FAST: bool, const JOIN_HOLDS: bool, const DISP
+         let mut drawn_weight = 1.0f32;
+         let mut counted: Vec<(u32, u64)> = Vec::new();
+         {
+-            if let Some(a) = area.rect().filter(|a| a.area() <= TRIAL_AREA) {
++            if let Some(a) = area.rect().filter(|a| a.area() <= TRIAL_AREA || local_only) {
+                 let local_limit = if local_only {
+                     local_colour_limit(a.area(), global.colours.len())
+                 } else {
+@@ -1214,7 +1246,25 @@ fn encode_once_priced<const REUSE_FAST: bool, const JOIN_HOLDS: bool, const DISP
+                     if distinct < global.colours.len() {
+                         sizes.push(distinct);
+                     }
+-                    for size in local_trial_sizes(&sizes, a.area(), pixels) {
++                    let trial_sizes = if local_only && a.area() > TRIAL_AREA {
++                        // One coarser table and the exact-colour end. Avoid a
++                        // full ladder of large RD parses inside this extra probe.
++                        let mut chosen: Vec<_> = sizes
++                            .iter()
++                            .copied()
++                            .filter(|&size| size <= distinct / 2)
++                            .next_back()
++                            .into_iter()
++                            .collect();
++                        if let Some(&last) = sizes.last() {
++                            chosen.push(last);
++                        }
++                        chosen.dedup();
++                        chosen
++                    } else {
++                        local_trial_sizes(&sizes, a.area(), pixels)
++                    };
++                    for size in trial_sizes {
+                         let colours = tree.palette(size);
+                         if colours.len() >= 2 && ladder.iter().all(|(_, c)| *c != colours) {
+                             ladder.push((size, colours));
+@@ -1814,6 +1864,48 @@ fn encode_once_priced<const REUSE_FAST: bool, const JOIN_HOLDS: bool, const DISP
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn large_low_colour_frames_can_try_local_tables_with_a_bounded_budget() {
++        use crate::{Animation, Compat, Effort, PlayedDelay, Px};
++        let mut builder = Animation::builder(400, 400);
++        for t in 0..2u16 {
++            builder
++                .push_pixels(
++                    (0..160_000)
++                        .map(|p| {
++                            let n = (p % 100) as u16 * 2 + t;
++                            Px::opaque(n as u8, (n >> 8) as u8, 80)
++                        })
++                        .collect(),
++                    PlayedDelay::from_centiseconds(7),
++                )
++                .unwrap();
++        }
++        let source = builder.finish().unwrap();
++        let analysis = Analysis::new(&source);
++        assert!(large_local_candidate(&analysis));
++        let tree = PaletteTree::new(&analysis, palette::MAX_PALETTE);
++        let prepared = Prepared::new(&analysis, &tree, search_for(Effort::Normal).k).unwrap();
++        let job = Job {
++            source: &source,
++            analysis: &analysis,
++            prepared: &prepared,
++            blocks: &[],
++            compat: Compat::Default,
++            effort: Effort::Normal,
++            stop: None,
++        };
++        let encoded = encode_local(&job, LambdaIndex(100))
++            .unwrap()
++            .expect("large local candidate");
++        crate::verify::check_lossy(&encoded.bytes, &source, &[], &encoded.moments).unwrap();
++        assert_eq!(encoded.bytes[10] & 0x80, 0, "all frames use local tables");
++        let mut rejected = analysis;
++        rejected.width = 149_999 / rejected.height;
++        assert!(!large_local_candidate(&rejected));
++        rejected.width = 4_000_001;
++        assert!(!large_local_candidate(&rejected));
++    }
+     use super::*;
+ 
+     #[test]
+diff --git a/src/search.rs b/src/search.rs
+index 721c03b..f12ce19 100644
+--- a/src/search.rs
++++ b/src/search.rs
+@@ -1825,7 +1825,18 @@ impl State {
+         let canvas_pixels = job.analysis.width * job.analysis.height;
+         let frames = job.source.frame_count();
+         let colours = job.prepared.palette.colours.len();
+-        let mut ks = if let Some(winner) = self.ledger.winner.as_ref() {
++        let large = job.effort != crate::Effort::Fast
++            && colours > plan::LOCAL_MAX_COLOURS
++            && plan::large_local_candidate(job.analysis);
++        let mut ks = if large {
++            let anchor = self
++                .ledger
++                .lowest_passing()
++                .map(|point| point.k)
++                .or_else(|| self.ledger.points.iter().map(|point| point.k).max());
++            let Some(anchor) = anchor else { return Ok(()) };
++            vec![anchor]
++        } else if let Some(winner) = self.ledger.winner.as_ref() {
+             if !frame_local_polishable(
+                 canvas_pixels,
+                 frames,

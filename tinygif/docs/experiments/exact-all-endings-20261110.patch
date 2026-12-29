@@ -1,0 +1,56 @@
+diff --git a/src/exact/plan.rs b/src/exact/plan.rs
+index c52d89a..f2f401b 100644
+--- a/src/exact/plan.rs
++++ b/src/exact/plan.rs
+@@ -363,15 +363,33 @@ pub(super) fn choose(
+     }
+     let mut order: Vec<Ending> = vec![incumbent];
+     let mut replaced = false;
+-    if let Some(challenger) = challenger {
+-        let held = real.total(planner, step, screen, incumbent, global, scratch);
++    // A bounded exhaustive two-frame price exposes endings the estimate ranked poorly.
++    let challengers = if priced
++        && planner.steps.len() <= 32
++        && usize::from(planner.source.canvas().0) * usize::from(planner.source.canvas().1) <= 65_536
++    {
++        options[1..].to_vec()
++    } else {
++        challenger.into_iter().collect::<Vec<_>>()
++    };
++    let mut best = if challengers.is_empty() {
++        None
++    } else {
++        real.total(planner, step, screen, incumbent, global, scratch)
++    };
++    for &challenger in &challengers {
+         let found = real.total(planner, step, screen, challenger, global, scratch);
+-        match (held, found) {
++        match (best, found) {
+             (Some(held), Some(found)) if found < held => {
+                 order.insert(0, challenger);
++                best = Some(found);
++                replaced = true;
++            }
++            (None, Some(found)) => {
++                order.insert(0, challenger);
++                best = Some(found);
+                 replaced = true;
+             }
+-            (None, Some(_)) => order.insert(0, challenger),
+             _ => order.push(challenger),
+         }
+     }
+@@ -387,11 +405,11 @@ pub(super) fn choose(
+     let real_done = started.elapsed();
+     if planner.trace {
+         eprintln!(
+-            "exact choose step {step}: estimate={}us real={}us options={} challenger={}",
++            "exact choose step {step}: estimate={}us real={}us options={} challengers={}",
+             estimate_done.as_micros(),
+             (real_done - estimate_done).as_micros(),
+             options.len(),
+-            challenger.is_some()
++            challengers.len()
+         );
+     }
+     for ending in order {

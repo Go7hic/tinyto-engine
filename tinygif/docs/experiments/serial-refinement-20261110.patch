@@ -1,0 +1,48 @@
+diff --git a/src/search.rs b/src/search.rs
+index 998b719..a1891e7 100644
+--- a/src/search.rs
++++ b/src/search.rs
+@@ -2149,7 +2149,7 @@ impl State {
+             };
+             match next {
+                 Next::Done => break,
+-                Next::Probe(ks) => self.round(job, judge, ks, max)?,
++                Next::Probe(ks) => self.refinement_round(job, judge, ks, max)?,
+             }
+         }
+         // On a tiny output, a percentage-based byte tolerance can hide a few bytes that
+@@ -2846,6 +2846,34 @@ impl State {
+         self.round_inner::<true>(job, judge, ks, max)
+     }
+ 
++    fn refinement_round(
++        &mut self,
++        job: &Job<'_>,
++        judge: &dyn Judge,
++        ks: Vec<i32>,
++        max: i32,
++    ) -> Result<(), Error> {
++        // Serial builds can consume feedback before paying for the third scout.
++        // Keep two points for the fit and use the strict early-round stopping policy.
++        #[cfg(not(feature = "parallel"))]
++        if ks.len() == 3 && !plan::lambda_independent(job) {
++            let mut ordered = ks;
++            ordered.sort_unstable();
++            ordered.swap(0, 1);
++            for (at, k) in ordered.into_iter().enumerate() {
++                if self.stopped {
++                    break;
++                }
++                if at == 2 && matches!(next_round(&self.ledger, &self.tried, max, 2), Next::Done) {
++                    break;
++                }
++                self.round_inner::<true>(job, judge, vec![k], max)?;
++            }
++            return Ok(());
++        }
++        self.round_inner::<true>(job, judge, ks, max)
++    }
++
+     fn round_inner<const REUSE: bool>(
+         &mut self,
+         job: &Job<'_>,

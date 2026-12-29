@@ -1,0 +1,10 @@
+[package]
+name = "tinybzip2"
+description = "Pure-Rust lossless bzip2 multi-member optimizer"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+rayon = "1.12.0"

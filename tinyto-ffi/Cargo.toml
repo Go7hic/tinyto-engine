@@ -1,0 +1,38 @@
+[package]
+name = "tinyto-ffi"
+description = "C-ABI shared/static library bindings for Tinyto with per-format Cargo feature selection"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["images", "archives"]
+images = ["tinyto/images"]
+archives = ["tinyto/archives"]
+media = ["tinyto/media"]
+all = ["tinyto/all"]
+
+gif = ["tinyto/gif"]
+png = ["tinyto/png"]
+apng = ["tinyto/apng"]
+jpeg = ["tinyto/jpeg"]
+webp = ["tinyto/webp"]
+avif = ["tinyto/avif"]
+jxl = ["tinyto/jxl"]
+tiff = ["tinyto/tiff"]
+bmp = ["tinyto/bmp"]
+heic = ["tinyto/heic"]
+hevc = ["tinyto/hevc"]
+brotli = ["tinyto/brotli"]
+bzip2 = ["tinyto/bzip2"]
+zstd = ["tinyto/zstd"]
+xz = ["tinyto/xz"]
+sevenzip = ["tinyto/sevenzip"]
+parallel = ["tinyto/parallel"]
+
+[dependencies]
+tinyto = { path = "../tinyto", default-features = false }

@@ -1,0 +1,16 @@
+[package]
+name = "tinyjxl"
+description = "Pure-Rust JPEG XL (Modular + VarDCT) encoder and decoder"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
+[dependencies]
+tinyimg-entropy = { path = "../tinyimg-entropy" }
+rayon = { version = "1.12.0", optional = true }
+rgb = { version = "0.8.53", default-features = false }

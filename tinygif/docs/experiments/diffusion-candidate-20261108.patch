@@ -1,0 +1,225 @@
+diff --git a/src/lzw/rd_parse.rs b/src/lzw/rd_parse.rs
+index 172657e..f094853 100644
+--- a/src/lzw/rd_parse.rs
++++ b/src/lzw/rd_parse.rs
+@@ -80,6 +80,7 @@ pub(crate) struct Params {
+     pub lambda: f32,
+     /// Share of a pixel's error handed on by diffusion.
+     pub gain: f32,
++    pub vertical_diffusion: bool,
+     pub min_code_size: u8,
+     pub t: u8,
+     /// Clear as soon as the dictionary is full (otherwise the forward trigger decides).
+@@ -1440,12 +1441,16 @@ fn parse_frame_diffusion<const BULK_T: bool, const STREAM: bool, const DIFFUSE:
+                     let below = at + w;
+                     if below < n {
+                         for q in 0..3 {
+-                            if xx > 0 {
+-                                diff[below - 1][q] += share[q] * (3.0 / 16.0);
+-                            }
+-                            diff[below][q] += share[q] * (5.0 / 16.0);
+-                            if (xx as usize) + 1 < w {
+-                                diff[below + 1][q] += share[q] * (1.0 / 16.0);
++                            if params.vertical_diffusion {
++                                diff[below][q] += share[q] * (9.0 / 16.0);
++                            } else {
++                                if xx > 0 {
++                                    diff[below - 1][q] += share[q] * (3.0 / 16.0);
++                                }
++                                diff[below][q] += share[q] * (5.0 / 16.0);
++                                if (xx as usize) + 1 < w {
++                                    diff[below + 1][q] += share[q] * (1.0 / 16.0);
++                                }
+                             }
+                         }
+                     }
+@@ -1614,6 +1619,7 @@ mod tests {
+                 let params = Params {
+                     lambda,
+                     gain: 0.75,
++                    vertical_diffusion: false,
+                     min_code_size: s.mcs,
+                     t: s.t,
+                     eager_clear,
+@@ -1689,6 +1695,7 @@ mod tests {
+         let params = Params {
+             lambda: 0.3,
+             gain: 0.75,
++            vertical_diffusion: false,
+             min_code_size: s.mcs,
+             t: s.t,
+             eager_clear: false,
+@@ -1802,6 +1809,7 @@ mod tests {
+         let params = Params {
+             lambda,
+             gain: 0.6,
++            vertical_diffusion: false,
+             min_code_size: setup.mcs,
+             t: setup.t,
+             eager_clear: eager,
+@@ -1908,6 +1916,7 @@ mod tests {
+                             let params = Params {
+                                 lambda,
+                                 gain: 0.6,
++                                vertical_diffusion: false,
+                                 min_code_size: s.mcs,
+                                 t: s.t,
+                                 eager_clear,
+@@ -2135,6 +2144,7 @@ mod tests {
+                     let params = Params {
+                         lambda,
+                         gain: 0.6,
++                        vertical_diffusion: false,
+                         min_code_size: 5,
+                         t: 16,
+                         eager_clear: false,
+@@ -2178,6 +2188,7 @@ mod tests {
+                     let params = Params {
+                         lambda,
+                         gain: 0.6,
++                        vertical_diffusion: false,
+                         min_code_size: s.mcs,
+                         t: s.t,
+                         eager_clear,
+@@ -2245,6 +2256,7 @@ mod tests {
+                 let params = Params {
+                     lambda: 2.0,
+                     gain: 0.6,
++                    vertical_diffusion: false,
+                     min_code_size: s.mcs,
+                     t: s.t,
+                     eager_clear: false,
+@@ -2476,6 +2488,7 @@ mod tests {
+                             let params = Params {
+                                 lambda,
+                                 gain: 0.6,
++                                vertical_diffusion: false,
+                                 min_code_size: s.mcs,
+                                 t: s.t,
+                                 eager_clear,
+@@ -2550,6 +2563,7 @@ mod tests {
+         let params = Params {
+             lambda: 1.0,
+             gain: 0.6,
++            vertical_diffusion: false,
+             min_code_size: s.mcs,
+             t: s.t,
+             eager_clear: false,
+diff --git a/src/palette.rs b/src/palette.rs
+index ebccf1d..804db99 100644
+--- a/src/palette.rs
++++ b/src/palette.rs
+@@ -287,6 +287,7 @@ impl PaletteTree {
+ 
+ /// The palette a probe codes with. The transparent index is a real slot after the colours, so
+ /// the table written holds `colours.len() + 1` entries; there is no phantom index.
++#[derive(Clone)]
+ pub(crate) struct Palette {
+     pub colours: Vec<[u8; 3]>,
+ }
+@@ -314,7 +315,9 @@ impl Palette {
+ 
+ /// What a probe reads that does not depend on λ: the palette, and for every colour of the book
+ /// its nearest palette entries (nearest first) and the distortion of the nearest one.
++#[derive(Clone)]
+ pub(crate) struct Prepared {
++    pub vertical_diffusion: bool,
+     pub palette: Palette,
+     /// Entries per shortlist.
+     pub k: usize,
+@@ -517,6 +520,7 @@ impl Prepared {
+         let mut palette_f: Vec<[f32; 3]> = lab.iter().map(|&l| percept::lab_f32(l)).collect();
+         palette_f.push([0.0; 3]);
+         Some(Prepared {
++            vertical_diffusion: false,
+             lab_f: analysis.lab.iter().map(|&l| percept::lab_f32(l)).collect(),
+             palette: Palette { colours },
+             k,
+diff --git a/src/plan.rs b/src/plan.rs
+index 2ea5529..e87d656 100644
+--- a/src/plan.rs
++++ b/src/plan.rs
+@@ -562,6 +562,7 @@ fn trial_cost(
+     let params = Params {
+         lambda: input.lambda,
+         gain: DITHER_GAIN,
++        vertical_diffusion: input.prepared.vertical_diffusion,
+         min_code_size: view.min_code_size(),
+         t: view.t_symbol(),
+         free_bits: FREE_BITS,
+@@ -791,8 +792,10 @@ pub(crate) fn encode(job: &Job<'_>, lambda: LambdaIndex) -> Result<Encoded, Fail
+         let cuts = [127usize, 63, 31, 15, 7];
+         let trial = |cut| {
+             if cut < global_colours {
+-                if let Some(smaller) = Prepared::with_cut(job.analysis, &tree, job.prepared.k, cut)
++                if let Some(mut smaller) =
++                    Prepared::with_cut(job.analysis, &tree, job.prepared.k, cut)
+                 {
++                    smaller.vertical_diffusion = job.prepared.vertical_diffusion;
+                     return Some(encode_once(job, &smaller, lambda, true));
+                 }
+             }
+@@ -1006,6 +1009,7 @@ fn encode_once_priced<const REUSE_FAST: bool, const JOIN_HOLDS: bool, const DISP
+         Params {
+             lambda: lam,
+             gain: DITHER_GAIN,
++            vertical_diffusion: prepared.vertical_diffusion,
+             min_code_size: view.min_code_size(),
+             t: view.t_symbol(),
+             free_bits: FREE_BITS,
+diff --git a/src/search.rs b/src/search.rs
+index 721c03b..5af0b8f 100644
+--- a/src/search.rs
++++ b/src/search.rs
+@@ -1094,6 +1094,9 @@ fn run_inner<const PALETTE_OVERLAP: bool>(
+                 state.ledger.keep(winner.bytes, winner.verdict, false);
+             }
+         }
++        if !state.stopped {
++            state.diffusion_candidate(&job, judge)?;
++        }
+         let mut alternatives = Vec::new();
+         for (_, bytes) in state.frame_probes.unwrap_or_default() {
+             if let Some((_, verdict)) = state
+@@ -1668,6 +1671,41 @@ fn compact_quality_probes(
+ }
+ 
+ impl State {
++    /// A single alternate diffusion probe competes after the ordinary curve is done.
++    fn diffusion_candidate(&mut self, job: &Job<'_>, judge: &dyn Judge) -> Result<(), Error> {
++        let work = job.analysis.width * job.analysis.height * job.source.frame_count();
++        if job.effort == crate::Effort::Fast
++            || job.source.frame_count() < 2
++            || work > 500_000
++            || !(33..=4096).contains(&job.analysis.rgb.len())
++        {
++            return Ok(());
++        }
++        let Some(anchor) = self.ledger.lowest_passing() else {
++            return Ok(());
++        };
++        let mut prepared = job.prepared.clone();
++        prepared.vertical_diffusion = true;
++        let alternate = Job {
++            prepared: &prepared,
++            ..*job
++        };
++        let candidate = match probe(&alternate, judge, anchor.k, &self.known) {
++            Ok(candidate) => candidate,
++            Err(Error::Stopped) => {
++                self.stopped = true;
++                return Ok(());
++            }
++            Err(error) => return Err(error),
++        };
++        self.encodes += 1;
++        self.known
++            .push((fingerprint(&candidate.bytes), candidate.verdict));
++        self.ledger
++            .keep(candidate.bytes, candidate.verdict, candidate.judged);
++        Ok(())
++    }
++
+     /// Fit lambda separately for a narrower global palette. Its points must never enter the
+     /// ordinary palette's score curve. Three rounds bound the extra work; only a smaller file
+     /// passing the same byte judge can displace the existing winner.

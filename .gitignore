@@ -1,0 +1,10 @@
+/target/
+/tinygif/target/
+/tinygif/wasm/target/
+/tinygif/wasm/pkg/
+/tinygif/fuzz/target/
+/tinyto-wasm/target/
+/tinyto-wasm/pkg/
+.DS_Store
+*.pyc
+__pycache__/

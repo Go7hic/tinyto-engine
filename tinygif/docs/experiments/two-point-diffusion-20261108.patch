@@ -1,0 +1,19 @@
+diff --git a/src/lzw/rd_parse.rs b/src/lzw/rd_parse.rs
+index 172657e..2fa3926 100644
+--- a/src/lzw/rd_parse.rs
++++ b/src/lzw/rd_parse.rs
+@@ -1440,13 +1440,7 @@ fn parse_frame_diffusion<const BULK_T: bool, const STREAM: bool, const DIFFUSE:
+                     let below = at + w;
+                     if below < n {
+                         for q in 0..3 {
+-                            if xx > 0 {
+-                                diff[below - 1][q] += share[q] * (3.0 / 16.0);
+-                            }
+-                            diff[below][q] += share[q] * (5.0 / 16.0);
+-                            if (xx as usize) + 1 < w {
+-                                diff[below + 1][q] += share[q] * (1.0 / 16.0);
+-                            }
++                            diff[below][q] += share[q] * (9.0 / 16.0);
+                         }
+                     }
+                 }

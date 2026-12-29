@@ -1,0 +1,10 @@
+[package]
+name = "tinyheic"
+description = "Pure-Rust HEIC still image encoder (RGBA, Display P3, auxiliary alpha, multi-tile grid, EXIF/XMP)"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+tinymedia-hevc = { path = "../../tinymedia/hevc" }

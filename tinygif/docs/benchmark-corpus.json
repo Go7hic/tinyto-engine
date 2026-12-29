@@ -1,0 +1,185 @@
+{
+  "description": "Historical 45-input corpus; external assets are not redistributed here.",
+  "files": [
+    {
+      "file": "alpha_gif_a.gif",
+      "sha256": "a2662e1042631e29fc08ca008041854091cc3383d0f4c1f735edbeff3cdfb55b"
+    },
+    {
+      "file": "anim-golden-gate.gif",
+      "sha256": "dcefa12c97df0804b99404e58b381d4f4550e863f13b0d272c3b0fe058fa4cd1"
+    },
+    {
+      "file": "anim-screen.gif",
+      "sha256": "b0e9abf437ba0f256e6c5a5c3e2afd8ccc986e8b8dcbb77ca13edb1901a1f8d1"
+    },
+    {
+      "file": "anim-sticker.gif",
+      "sha256": "087517a6fe80114ceafafb548546f519f875ced582301b12086cadc3d28c7bdc"
+    },
+    {
+      "file": "animated-gif-1.gif",
+      "sha256": "e4f39e1469284068a7b1b6dbab1c9ea44c4256e710ffc7e66595e0e9519967da"
+    },
+    {
+      "file": "animated-gif-2.gif",
+      "sha256": "852e57cd68208809eaf1f839d207fb9ab54b5168172d721d2331f6e3268eafcf"
+    },
+    {
+      "file": "animated-gif-3.gif",
+      "sha256": "a9586cef340aa173827c44aadbbac12825e577ba0d75fa08274de7a2867cfe78"
+    },
+    {
+      "file": "animated-gif-4.gif",
+      "sha256": "d750e19cfe41758dca82813c9633263b8c06d38556dddea1027db203cbf54363"
+    },
+    {
+      "file": "animated-gif-5.gif",
+      "sha256": "10909e936507b770700e5a81d7e2c565dce8c5f6867127cc94f8d8e4af7f0a1c"
+    },
+    {
+      "file": "animation-alpha-test.gif",
+      "sha256": "29e01362d0cd0f3af02cc6c1fef4e89d2925645ae4a72a00ea7ac87a4628c7f7"
+    },
+    {
+      "file": "any-disposal.gif",
+      "sha256": "33a29843c79ab2ae264bf14aa5f9466c2eec9cd9597e2c03cf0fa834ab979d60"
+    },
+    {
+      "file": "border_touching_layers.gif",
+      "sha256": "38bd62b98b086ffed7eb31915d36e1e9f8939dc0609aa482589dbb146951ce36"
+    },
+    {
+      "file": "commons-earth.gif",
+      "sha256": "b0acdc9a01f91f6123dbff38d4bee59d0d6e4b26071b5c83937b242b6b202378"
+    },
+    {
+      "file": "commons-horse.gif",
+      "sha256": "eb40bebc1f039e7c2a121673c3b55d4aa73582f858053dbbcca9ebce9e2b479d"
+    },
+    {
+      "file": "commons-newton.gif",
+      "sha256": "47f6bcd67d0fdff8074e256a034ae7cd2693613df16ccf529e48d93b62b424f0"
+    },
+    {
+      "file": "commons-quicksort.gif",
+      "sha256": "83b41f746322b235909911419b891c3d2befcf37202764fda7dd1de4838733ac"
+    },
+    {
+      "file": "gif-1280x720-20fps.gif",
+      "sha256": "5b7885ad67fb3cff9ead3120210367c2ea9f33e249f35d1315e5e55e2231419d"
+    },
+    {
+      "file": "gif-odd-241x135.gif",
+      "sha256": "64c39a476e01beff3c3b03b5f103f9fcad546cda8b7788d73a4b79225d302a36"
+    },
+    {
+      "file": "gif-small-opaque.gif",
+      "sha256": "8fee58083523a66f9a85c419ae24980be26edf8132804bd0c4b9d16df2fd71c7"
+    },
+    {
+      "file": "gif-transparent.gif",
+      "sha256": "f27fd3eb33810a9a934c253d2096636c061e75fb1bb5697ae03de3579768e993"
+    },
+    {
+      "file": "interlaced.gif",
+      "sha256": "e5771812f4575268f9c1d84681254d0e5c59c37754c0cb1c94b6cfef0d861f44"
+    },
+    {
+      "file": "large-gif-anim-combine.gif",
+      "sha256": "a8b38a5e3b1ae024c213ad48fd101ced6ffdc6e6f7efd0c305d5540e71623a7d"
+    },
+    {
+      "file": "large-gif-anim-full-frame-replace.gif",
+      "sha256": "8232e887deb1344ed72170c777e883bc9f7e98f235b239646d459e21c8add41f"
+    },
+    {
+      "file": "lorem-animated-10frames.gif",
+      "sha256": "064f3026cf7096dea94ff7c948765d1c3972d6adb69cc0ac05069e202f1aaeb5"
+    },
+    {
+      "file": "mixed-disposal.gif",
+      "sha256": "60b2528d3955c2e0ebe57bfce5592b10bcec12258ac46abe45a13768d439022d"
+    },
+    {
+      "file": "photo-12.gif",
+      "sha256": "afd40d11b0fee5b31fe1c72091b977b4503338ddfb718e233970d1ff0e32b265"
+    },
+    {
+      "file": "photo-24.gif",
+      "sha256": "e7f4a0ff13130cf8e280bb555e303eaf33a6dcc93f7d99e0707185c364373934"
+    },
+    {
+      "file": "photo-6.gif",
+      "sha256": "3db7a253d2783eb5d0e623086621ff3afd675f2e1cb660c9db390e09eb24ac63"
+    },
+    {
+      "file": "sample_1.gif",
+      "sha256": "b7f4cb970d8f3c1705e190b6dbe398592a89986bf94b060b59bfe716f045e6f6"
+    },
+    {
+      "file": "scene-block.gif",
+      "sha256": "064c5d4fb7b62547ee17d5e392e55a4b404146fcf22b55cc3c4b97f5fbd27e2e"
+    },
+    {
+      "file": "scene-flip-flop.gif",
+      "sha256": "81d2949161530eb1442599fee09a8d09ff58da2ef243ed1c76a1f58529004e76"
+    },
+    {
+      "file": "scene-full-palette.gif",
+      "sha256": "733e7b628358ce02599319168abebeffdb4847a204c60d08444af88192455a05"
+    },
+    {
+      "file": "scene-rainbow.gif",
+      "sha256": "5d5a42c65533086869290990b782710e74b6b087a4abe954bb0f570e06ea937f"
+    },
+    {
+      "file": "scene-sticker.gif",
+      "sha256": "7f8d235eba6465cb2a80dc6af2ae8f11cb09435ceaaf0a7ed4770d27c934a549"
+    },
+    {
+      "file": "scene-strokes.gif",
+      "sha256": "0a8a835562b6b1d3ef5891eccd41da8ff91eb1c6394b70be97194dc7cac7e322"
+    },
+    {
+      "file": "scene-timeline.gif",
+      "sha256": "016e976c6ace9cd6fb968a8ada14a6e1ae95c6dfc47fcd0d3605763db776372b"
+    },
+    {
+      "file": "scene-typing.gif",
+      "sha256": "c2421c9130f6b7602cd479a40fd79a794497fd8b66e886b3cff876820feab589"
+    },
+    {
+      "file": "screen-clean-24.gif",
+      "sha256": "49f39f10298bcb68fcdd6a4348e80c9e9ba77bfdbcc0500d2e94473f310953ad"
+    },
+    {
+      "file": "screen-clean-6.gif",
+      "sha256": "7c18d35e9b99059502fc7ae4a7e46aac52952cca8a789e99022655728f6a3859"
+    },
+    {
+      "file": "screen-noisy-12.gif",
+      "sha256": "da816e4bea0a4d44a1aa7f0efc53580df9a0fffa81ddea1cfbd620f12d40bd1f"
+    },
+    {
+      "file": "screen-noisy-24.gif",
+      "sha256": "dea63e391fbd96dcd1704a7a56e23068dfa9e7e35aaef2b28163ad8e4b9a7efd"
+    },
+    {
+      "file": "screen-noisy-6.gif",
+      "sha256": "8dbeb70b9085912c62141febe9260caf89b1c829ff60dc07487507aaa6affe6c"
+    },
+    {
+      "file": "indexed-moving-box.gif",
+      "sha256": "fac4a99bbc10ea4f6f0412924795f3a0c932287ff0885fa4137a3c160aca354a"
+    },
+    {
+      "file": "newton-crop-variable.gif",
+      "sha256": "09e24f2b22d29564c9ecd943d714dfe5972728f7fa863f065c3359c72de90326"
+    },
+    {
+      "file": "newton-reverse-variable.gif",
+      "sha256": "9123c01faa75e4aa5039664866fabe9d85900fcc83c4b4837ecafe4f564c25de"
+    }
+  ]
+}

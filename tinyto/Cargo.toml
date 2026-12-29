@@ -1,0 +1,66 @@
+[package]
+name = "tinyto"
+description = "Modular Rust compression SDK — import any single format or combine via Cargo features"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[features]
+default = ["images", "archives"]
+
+# Convenience bundles
+images = ["gif", "png", "apng", "jpeg", "webp", "avif", "jxl", "tiff", "bmp"]
+archives = ["brotli", "bzip2", "zstd", "xz", "sevenzip"]
+media = ["heic", "hevc"]
+all = ["images", "archives", "media", "dng", "jbig2", "audio"]
+
+# Per-format image features
+gif = ["dep:tinygif"]
+gif-judge = ["gif", "tinygif/judge"]
+gif-parallel = ["gif", "tinygif/parallel"]
+png = ["dep:tinypng"]
+apng = ["png", "tinypng/apng-native"]
+jpeg = ["dep:tinyjpeg"]
+webp = ["dep:tinywebp"]
+avif = ["dep:tinyavif"]
+jxl = ["dep:tinyjxl"]
+tiff = ["dep:tinytiff"]
+bmp = ["dep:tinybmp"]
+dng = ["dep:tinydng"]
+heic = ["dep:tinyheic"]
+
+# Per-format document / audio / video features
+jbig2 = ["dep:tinyjbig2"]
+audio = ["dep:tinyaudio"]
+hevc = ["dep:tinyhevc"]
+
+# Per-format archive/stream features
+brotli = ["dep:tinybrotli"]
+bzip2 = ["dep:tinybzip2"]
+zstd = ["dep:tinyzstd"]
+lzma = ["dep:tinylzma"]
+xz = ["lzma", "tinylzma/xz"]
+sevenzip = ["lzma", "tinylzma/sevenzip"]
+
+# Parallelism forwarding
+parallel = ["tinypng?/parallel", "tinyjxl?/parallel", "tinygif?/parallel"]
+
+[dependencies]
+tinygif = { path = "../tinygif", default-features = false, optional = true }
+tinypng = { path = "../crates/tinypng", default-features = false, optional = true }
+tinyjpeg = { path = "../crates/tinyjpeg", optional = true }
+tinywebp = { path = "../crates/tinywebp", optional = true }
+tinyavif = { path = "../crates/tinyavif", optional = true }
+tinyjxl = { path = "../crates/tinyjxl", default-features = false, optional = true }
+tinytiff = { path = "../crates/tinytiff", optional = true }
+tinybmp = { path = "../crates/tinybmp", optional = true }
+tinydng = { path = "../crates/tinydng", optional = true }
+tinyjbig2 = { path = "../crates/tinyjbig2", optional = true }
+tinyaudio = { path = "../crates/tinyaudio", optional = true }
+tinyheic = { path = "../crates/tinyheic", optional = true }
+tinyhevc = { path = "../crates/tinyhevc", optional = true }
+tinybrotli = { path = "../crates/tinybrotli", optional = true }
+tinybzip2 = { path = "../crates/tinybzip2", optional = true }
+tinyzstd = { path = "../crates/tinyzstd", optional = true }
+tinylzma = { path = "../crates/tinylzma", default-features = false, optional = true }

@@ -1,0 +1,476 @@
+diff --git a/src/lzw/rd_parse.rs b/src/lzw/rd_parse.rs
+index 172657e..6f3921c 100644
+--- a/src/lzw/rd_parse.rs
++++ b/src/lzw/rd_parse.rs
+@@ -47,6 +47,17 @@ fn sub(a: V3, b: V3) -> V3 {
+     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+ }
+ 
++/// One clamping and gain order for DFS, phrase evaluation and committed pixels.
++#[inline(always)]
++fn diffused_error(target: V3, selected: V3, gain: f32) -> V3 {
++    sub(target, selected).map(|error| error.clamp(-CLAMP, CLAMP) * gain)
++}
++
++#[inline(always)]
++fn horizontal_error(share: V3) -> V3 {
++    share.map(|error| error * (7.0 / 16.0))
++}
++
+ #[inline(always)]
+ fn d2(e: V3) -> f32 {
+     e[0] * e[0] + e[1] * e[1] + e[2] * e[2]
+@@ -297,8 +308,8 @@ struct Ctx<'a> {
+     field: &'a Field<'a>,
+     tables: &'a Tables<'a>,
+     lambda: f32,
+-    /// Share of the error a search branch carries to the next pixel: gain * 7/16.
+-    carry_share: f32,
++    /// Gain applied before distributing the clamped selected-symbol residual.
++    gain: f32,
+     t: u8,
+     free: &'a [FreeSymbols],
+     distances: &'a Distances,
+@@ -404,12 +415,11 @@ fn evaluate<const BOUNDED: bool, const DIFFUSE: bool>(
+                 return None;
+             }
+             c = if DIFFUSE {
+-                let near = nearest_error(cx.tables, cx.distances, id, cx.k, v);
+-                [
+-                    near[0].clamp(-CLAMP, CLAMP) * cx.carry_share,
+-                    near[1].clamp(-CLAMP, CLAMP) * cx.carry_share,
+-                    near[2].clamp(-CLAMP, CLAMP) * cx.carry_share,
+-                ]
++                horizontal_error(diffused_error(
++                    v,
++                    cx.tables.palette[usize::from(symbol)],
++                    cx.gain,
++                ))
+             } else {
+                 [0.0; 3]
+             };
+@@ -584,8 +594,8 @@ fn free_match<const T_RUNS: bool, const GREEDY: bool, const DIFFUSE: bool>(
+     }
+ }
+ 
+-/// The error `v` leaves against the nearest entry of colour `id`'s shortlist: what diffusion
+-/// hands on (see `expand`).
++/// Reference nearest-colour error for distance-cache tests.
++#[cfg(test)]
+ fn nearest_error(tables: &Tables<'_>, cache: &Distances, id: usize, k: usize, v: V3) -> V3 {
+     let shortlist = &tables.shortlist[id * k..id * k + k];
+     if let Some(&first) = shortlist.first() {
+@@ -663,11 +673,7 @@ fn expand<const DIFFUSE: bool>(
+                 target.map(|value| value + 0.0)
+             };
+             let weight = cx.field.weight[at];
+-            // What diffusion carries on is the error the nearest entry would leave (the part no
+-            // palette can avoid), not the error of a substitution the search chose to pay for.
+             let mut distances = [0f32; 16];
+-            let mut nearest = f32::MAX;
+-            let mut nearest_error = [0f32; 3];
+             let fixed = if DIFFUSE {
+                 None
+             } else {
+@@ -675,39 +681,11 @@ fn expand<const DIFFUSE: bool>(
+             };
+             if let Some(fixed) = fixed {
+                 distances[..cx.k].copy_from_slice(&fixed[..cx.k]);
+-            } else if cx.distances.fill(id, v, &mut distances) {
+-                if DIFFUSE {
+-                    if distances[0] == 0.0 {
+-                        nearest_error = sub(v, cx.tables.palette[usize::from(shortlist[0])]);
+-                    } else {
+-                        for (n, &symbol) in shortlist.iter().enumerate() {
+-                            if distances[n] < nearest {
+-                                nearest = distances[n];
+-                                nearest_error = sub(v, cx.tables.palette[usize::from(symbol)]);
+-                            }
+-                        }
+-                    }
+-                }
+-            } else {
++            } else if !cx.distances.fill(id, v, &mut distances) {
+                 for (n, &symbol) in shortlist.iter().enumerate() {
+-                    let e = sub(v, cx.tables.palette[usize::from(symbol)]);
+-                    let d = d2(e);
+-                    distances[n] = d;
+-                    if DIFFUSE && d < nearest {
+-                        nearest = d;
+-                        nearest_error = e;
+-                    }
++                    distances[n] = d2(sub(v, cx.tables.palette[usize::from(symbol)]));
+                 }
+             }
+-            let carry = if DIFFUSE {
+-                [
+-                    nearest_error[0].clamp(-CLAMP, CLAMP) * cx.carry_share,
+-                    nearest_error[1].clamp(-CLAMP, CLAMP) * cx.carry_share,
+-                    nearest_error[2].clamp(-CLAMP, CLAMP) * cx.carry_share,
+-                ]
+-            } else {
+-                [0.0; 3]
+-            };
+             for (n, &symbol) in shortlist.iter().enumerate() {
+                 let code = if root {
+                     u32::from(symbol)
+@@ -722,7 +700,15 @@ fn expand<const DIFFUSE: bool>(
+                     d: weight * distances[n],
+                     code,
+                     symbol,
+-                    carry,
++                    carry: if DIFFUSE {
++                        horizontal_error(diffused_error(
++                            v,
++                            cx.tables.palette[usize::from(symbol)],
++                            cx.gain,
++                        ))
++                    } else {
++                        [0.0; 3]
++                    },
+                 };
+                 count += 1;
+             }
+@@ -899,7 +885,7 @@ impl Scratch {
+     }
+ }
+ 
+-/// With an exact first colour at every drawable pixel, nearest-error diffusion stays zero.
++/// Selected-error diffusion stays zero only when every eligible colour is exact.
+ fn zero_diffusion(field: &Field<'_>, tables: &Tables<'_>, params: &Params) -> bool {
+     if !(params.gain > 0.0 && params.gain.is_finite() && (params.gain * 7.0 / 16.0).is_finite())
+         || params.search.k == 0
+@@ -917,12 +903,14 @@ fn zero_diffusion(field: &Field<'_>, tables: &Tables<'_>, params: &Params) -> bo
+         if seen[id / 64] & bit != 0 {
+             continue;
+         }
+-        let symbol = tables.shortlist[id * params.search.k];
+         let target = tables.lab[id];
+-        let colour = tables.palette[usize::from(symbol)];
+-        if (0..3).any(|channel| !target[channel].is_finite() || target[channel] != colour[channel])
+-        {
+-            return false;
++        for &symbol in &tables.shortlist[id * params.search.k..(id + 1) * params.search.k] {
++            let colour = tables.palette[usize::from(symbol)];
++            if (0..3)
++                .any(|channel| !target[channel].is_finite() || target[channel] != colour[channel])
++            {
++                return false;
++            }
+         }
+         seen[id / 64] |= bit;
+     }
+@@ -1156,7 +1144,6 @@ fn parse_frame_diffusion<const BULK_T: bool, const STREAM: bool, const DIFFUSE:
+         distances,
+     } = scratch;
+ 
+-    let carry_share = params.gain * 7.0 / 16.0;
+     let cx = Ctx {
+         n,
+         w: w as u32,
+@@ -1164,7 +1151,7 @@ fn parse_frame_diffusion<const BULK_T: bool, const STREAM: bool, const DIFFUSE:
+         field,
+         tables,
+         lambda: params.lambda,
+-        carry_share,
++        gain: params.gain,
+         t,
+         free,
+         distances,
+@@ -1426,17 +1413,8 @@ fn parse_frame_diffusion<const BULK_T: bool, const STREAM: bool, const DIFFUSE:
+                         target[1] + c[1] + d[1],
+                         target[2] + c[2] + d[2],
+                     ];
+-                    let e = nearest_error(tables, cx.distances, id, k, v);
+-                    let share = [
+-                        e[0].clamp(-CLAMP, CLAMP) * params.gain,
+-                        e[1].clamp(-CLAMP, CLAMP) * params.gain,
+-                        e[2].clamp(-CLAMP, CLAMP) * params.gain,
+-                    ];
+-                    c = [
+-                        share[0] * (7.0 / 16.0),
+-                        share[1] * (7.0 / 16.0),
+-                        share[2] * (7.0 / 16.0),
+-                    ];
++                    let share = diffused_error(v, tables.palette[usize::from(symbol)], params.gain);
++                    c = horizontal_error(share);
+                     let below = at + w;
+                     if below < n {
+                         for q in 0..3 {
+@@ -1476,6 +1454,169 @@ mod tests {
+     use crate::lzw::pack;
+     use crate::testutil::{decode_indices, Rng};
+ 
++    #[test]
++    fn selected_symbol_carry_agrees_between_expansion_and_evaluation() {
++        let field = Field {
++            width: 3,
++            ids: &[0, 0, 0],
++            class: &[FREE, MUST_T, NO_T],
++            weight: &[1.0; 3],
++            screen_error: &[0.0; 3],
++        };
++        let tables = Tables {
++            lab: &[[50.0, 0.0, 0.0]],
++            shortlist: &[0, 1],
++            palette: &[[50.0, 0.0, 0.0], [70.0, -40.0, 3.0]],
++        };
++        let distances = Distances::default();
++        let cx = Ctx {
++            n: 3,
++            w: 3,
++            k: 2,
++            field: &field,
++            tables: &tables,
++            lambda: 1.0,
++            gain: 0.6,
++            t: 2,
++            free: &[],
++            distances: &distances,
++        };
++        let mut dict = Dict::new();
++        dict.reset(4, 2);
++        let mut level = Level::new();
++        let diff = [[0.0; 3]; 3];
++        expand::<true>(&cx, &dict, &diff, &mut level, 0, true);
++        for kid in &level.kids[..level.count] {
++            let (_, carry, _) = evaluate::<false, true>(
++                &cx,
++                &diff,
++                &[kid.symbol],
++                0,
++                0,
++                [0.0; 3],
++                3.0,
++                f32::INFINITY,
++            )
++            .unwrap();
++            assert_eq!(carry, kid.carry);
++        }
++        let changed = level.kids[..level.count]
++            .iter()
++            .find(|kid| kid.symbol == 1)
++            .unwrap();
++        for (actual, expected) in changed.carry.iter().zip([-3.9375, 3.9375, -0.7875]) {
++            assert!((actual - expected).abs() < 0.000001);
++        }
++        assert_eq!(
++            level.kids[..level.count]
++                .iter()
++                .find(|kid| kid.symbol == 0)
++                .unwrap()
++                .carry,
++            [0.0; 3]
++        );
++        let (_, carry, _) =
++            evaluate::<false, true>(&cx, &diff, &[1, 2], 0, 0, [0.0; 3], 3.0, f32::INFINITY)
++                .unwrap();
++        assert_eq!(carry, [0.0; 3]);
++        assert!(
++            evaluate::<false, true>(&cx, &diff, &[1], 1, 1, [0.0; 3], 3.0, f32::INFINITY).is_none()
++        );
++        assert!(
++            evaluate::<false, true>(&cx, &diff, &[2], 2, 2, [0.0; 3], 3.0, f32::INFINITY).is_none()
++        );
++        let params = Params {
++            lambda: 1.0,
++            gain: 0.6,
++            min_code_size: 2,
++            t: 2,
++            eager_clear: false,
++            search: Search::new(2, 16, 1),
++            free_bits: 0.5,
++        };
++        assert!(!zero_diffusion(&field, &tables, &params));
++    }
++
++    #[test]
++    fn committed_plane_tracks_selected_symbols_across_rows_and_transparency() {
++        for width in [1, 17] {
++            let n = width * 32;
++            let mut s = setup(&mut Rng(563), n, width, 7, 4, 3);
++            s.lab[1] = s.palette[0];
++            s.lab[2] = s.palette[1];
++            s.shortlist[4..8].copy_from_slice(&[0, 1, 2, 3]);
++            s.shortlist[8..12].copy_from_slice(&[1, 0, 2, 3]);
++            for at in 0..n {
++                s.ids[at] = if at >= 16 && at % 5 == 0 { 2 } else { 1 };
++                s.class[at] = NO_T;
++                if at % 31 == 30 {
++                    s.ids[at] = 0;
++                    s.class[at] = MUST_T;
++                }
++            }
++            let field = Field {
++                width,
++                ids: &s.ids,
++                class: &s.class,
++                weight: &s.weight,
++                screen_error: &s.screen_error,
++            };
++            let tables = Tables {
++                lab: &s.lab,
++                shortlist: &s.shortlist,
++                palette: &s.palette,
++            };
++            let params = Params {
++                lambda: 0.00001,
++                gain: 0.6,
++                min_code_size: s.mcs,
++                t: s.t,
++                eager_clear: false,
++                search: Search::new(4, 48, 4),
++                free_bits: 0.5,
++            };
++            let mut scratch = Scratch::new();
++            let mut indices = vec![0; n];
++            let codes =
++                parse_frame(&mut scratch, &field, &tables, &params, None, &mut indices).unwrap();
++            assert_decodes_to(&codes, s.mcs, width, &indices);
++            let mut plane = vec![[0.0f32; 3]; n];
++            let mut carry = [0.0f32; 3];
++            let mut substitutions = 0;
++            for (at, &symbol) in indices.iter().enumerate() {
++                let x = at % width;
++                if x == 0 {
++                    carry = [0.0; 3];
++                }
++                if symbol == s.t {
++                    carry = [0.0; 3];
++                    continue;
++                }
++                let id = s.ids[at] as usize;
++                substitutions += usize::from(symbol != s.shortlist[id * 4]);
++                for channel in 0..3 {
++                    let error = (s.lab[id][channel] + carry[channel] + plane[at][channel]
++                        - s.palette[usize::from(symbol)][channel])
++                        .clamp(-15.0, 15.0)
++                        * 0.6;
++                    carry[channel] = error * (7.0 / 16.0);
++                    let below = at + width;
++                    if below < n {
++                        if x > 0 {
++                            plane[below - 1][channel] += error * (3.0 / 16.0);
++                        }
++                        plane[below][channel] += error * (5.0 / 16.0);
++                        if x + 1 < width {
++                            plane[below + 1][channel] += error * (1.0 / 16.0);
++                        }
++                    }
++                }
++            }
++            assert!(substitutions > 0);
++            assert_eq!(scratch.diff, plane);
++        }
++    }
++
+     #[test]
+     fn direct_dictionary_keeps_first_entry_and_clears_by_generation() {
+         let mut dict = Dict::new();
+@@ -1978,37 +2119,45 @@ mod tests {
+                     2522494144700131681
+                 ),
+                 (
+-                    9184388554123923128,
+-                    6700404364791353910,
+-                    10298315202447662332
++                    1746019512273849558,
++                    3360765930338160342,
++                    10512030847663312351
+                 ),
+-                (996328560035253758, 5533536030534769043, 6247551267012592212),
+-                (11219077561305664743, 265152812095728451, 368353634065397810),
+                 (
+-                    15963802266141179970,
+-                    4528258749610142384,
+-                    18068798841097783763
++                    16653206057842114457,
++                    8536080106289521623,
++                    2958678964067883295
+                 ),
+                 (
+-                    13082378458305661351,
+-                    16243353008350259779,
+-                    13515565008819924219
++                    12337438043266574699,
++                    11268352346695717471,
++                    9427833802240081835
+                 ),
+                 (
+-                    8765184913028117802,
+-                    14857482379360521147,
+-                    15464904820853478770
++                    16104042639640388486,
++                    17026162303049591166,
++                    4708455609063989162
+                 ),
+                 (
+-                    5053090514810923594,
+-                    3956752622688862759,
+-                    10729680436187894702
++                    10761152375781609523,
++                    15946566218957235156,
++                    8744880401764077244
+                 ),
+                 (
+-                    2717628418433493609,
+-                    1660538777745355992,
+-                    10735030243499559243
+-                )
++                    4913199406587008519,
++                    16104420421281031629,
++                    6543114006381259235
++                ),
++                (
++                    16196849734844669825,
++                    2563632767032881644,
++                    7381451351986140685
++                ),
++                (
++                    11603712453618660778,
++                    14472083077008681227,
++                    13749642605142269626
++                ),
+             ]
+         );
+     }
+@@ -2153,7 +2302,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn exact_shortlists_preserve_the_full_diffusion_parse() {
++    fn all_exact_shortlists_preserve_the_full_diffusion_parse() {
+         let mut rng = Rng(0x0D1F_F051);
+         let mut before = Scratch::new();
+         let mut after = Scratch::new();
+@@ -2169,7 +2318,9 @@ mod tests {
+                     *weight = [0.0, 0.125, 0.5, 1.0, 1.25, 2.0, 7.5][at % 7];
+                 }
+                 for id in 1..s.lab.len() {
+-                    s.lab[id] = s.palette[usize::from(s.shortlist[id * k])];
++                    let symbol = s.shortlist[id * k];
++                    s.lab[id] = s.palette[usize::from(symbol)];
++                    s.shortlist[id * k..(id + 1) * k].fill(symbol);
+                 }
+                 s.lab[0] = [f32::NAN; 3]; // Only MustT pixels use this id.
+                 for (lambda, topk, eager_clear) in
+@@ -2402,7 +2553,7 @@ mod tests {
+                         field: &field,
+                         tables: &tables,
+                         lambda,
+-                        carry_share: 0.2625,
++                        gain: 0.6,
+                         t: 2,
+                         free: &[],
+                         distances: &distances,
+@@ -2448,7 +2599,9 @@ mod tests {
+                 let mut s = setup(&mut rng, n, width, 63, k, 3);
+                 if exact {
+                     for id in 1..s.lab.len() {
+-                        s.lab[id] = s.palette[usize::from(s.shortlist[id * k])];
++                        let symbol = s.shortlist[id * k];
++                        s.lab[id] = s.palette[usize::from(symbol)];
++                        s.shortlist[id * k..(id + 1) * k].fill(symbol);
+                     }
+                 }
+                 let field = Field {

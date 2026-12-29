@@ -1,0 +1,13 @@
+[package]
+name = "tinyavif"
+description = "Pure-Rust AVIF still encoder (RGBA alpha, Display P3, multi-tile AV1 + ISOBMFF)"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+rgb = { version = "0.8.53", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1.12.0"

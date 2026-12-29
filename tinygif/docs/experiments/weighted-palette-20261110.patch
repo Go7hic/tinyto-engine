@@ -1,0 +1,111 @@
+diff --git a/src/palette.rs b/src/palette.rs
+index ebccf1d..524959e 100644
+--- a/src/palette.rs
++++ b/src/palette.rs
+@@ -67,12 +67,34 @@ pub(crate) struct PaletteTree {
+ }
+ 
+ impl PaletteTree {
+-    /// Splits the colours of `analysis` (weighted by pixels) best first until no node can be
+-    /// split further, or `limit` leaves exist.
++    /// Splits colours best first. Books requiring quantization combine pixel counts with
++    /// masking importance, bounding the relative per-pixel weight below two.
+     pub(crate) fn new(analysis: &Analysis, limit: usize) -> PaletteTree {
+-        let ids: Vec<(u32, u64)> = (1..analysis.rgb.len() as u32)
++        let mut ids: Vec<(u32, u64)> = (1..analysis.rgb.len() as u32)
+             .map(|id| (id, analysis.counts[id as usize]))
+             .collect();
++        if ids.len() > MAX_PALETTE {
++            for (_, weight) in &mut ids {
++                *weight *= 255;
++            }
++            for (frame, weights) in analysis.ids.iter().zip(&analysis.weight) {
++                for (&id, &weight) in frame.iter().zip(weights.iter()) {
++                    if id != 0 {
++                        ids[id as usize - 1].1 += u64::from(weight);
++                    }
++                }
++            }
++            // A uniform importance map must not perturb integer split-cost rounding.
++            let first = u128::from(ids[0].1);
++            let count = u128::from(analysis.counts[1]);
++            if ids.iter().all(|&(id, weight)| {
++                u128::from(weight) * count == first * u128::from(analysis.counts[id as usize])
++            }) {
++                for (id, weight) in &mut ids {
++                    *weight = analysis.counts[*id as usize];
++                }
++            }
++        }
+         PaletteTree::of_ids(analysis, &ids, limit)
+     }
+ 
+@@ -624,6 +646,68 @@ mod tests {
+     use super::*;
+     use crate::animation::{Animation, PlayedDelay, Px};
+ 
++    #[test]
++    fn bounded_importance_preserves_transparency_and_uniform_fits() {
++        let mut pixels = vec![Px::TRANSPARENT];
++        pixels.extend((0..256).map(|i| Px::opaque(i as u8, (i / 2) as u8, 80)));
++        let mut builder = Animation::builder(257, 1);
++        builder
++            .push_pixels(pixels, PlayedDelay::from_centiseconds(5))
++            .unwrap();
++        let source = builder.finish().unwrap();
++        let mut analysis = Analysis::new(&source);
++        assert_eq!(analysis.rgb.len(), 257);
++        let counted: Vec<_> = (1..analysis.rgb.len() as u32)
++            .map(|id| (id, analysis.counts[id as usize]))
++            .collect();
++        let raw = PaletteTree::of_ids(&analysis, &counted, MAX_PALETTE);
++        for weight in [32, 128, 255] {
++            analysis.weight[0].fill(weight);
++            let tree = PaletteTree::new(&analysis, MAX_PALETTE);
++            assert_eq!(tree.points.len(), 256);
++            assert_eq!(tree.points.iter().map(|p| p.weight).sum::<u64>(), 256);
++            for cut in [1, 15, 63, 255] {
++                assert_eq!(tree.palette(cut), raw.palette(cut));
++            }
++        }
++    }
++
++    #[test]
++    fn bounded_importance_favours_visible_colours_without_changing_counts() {
++        let pixels = (0..256)
++            .map(|i| Px::opaque(i as u8, (i / 2) as u8, 80))
++            .collect();
++        let mut builder = Animation::builder(256, 1);
++        builder
++            .push_pixels(pixels, PlayedDelay::from_centiseconds(5))
++            .unwrap();
++        let source = builder.finish().unwrap();
++        let mut analysis = Analysis::new(&source);
++        let counts = analysis.counts.clone();
++        analysis.weight[0].fill(32);
++        let dim = PaletteTree::new(&analysis, MAX_PALETTE).palette(1)[0];
++        analysis.weight[0][128..].fill(255);
++        let tree = PaletteTree::new(&analysis, MAX_PALETTE);
++        assert!(tree.palette(1)[0][0] > dim[0]);
++        assert_eq!(analysis.counts, counts);
++        assert_eq!(
++            tree.palette(63),
++            PaletteTree::new(&analysis, MAX_PALETTE).palette(63)
++        );
++        assert!(tree.points.iter().all(|p| (287..=510).contains(&p.weight)));
++    }
++
++    #[test]
++    fn indexed_books_keep_count_weighted_reduced_palettes() {
++        let source = rgb_guard_source(32, 16);
++        let mut analysis = Analysis::new(&source);
++        let before = PaletteTree::new(&analysis, MAX_PALETTE).palette(2);
++        for weights in &mut analysis.weight {
++            weights.fill(0);
++        }
++        assert_eq!(PaletteTree::new(&analysis, MAX_PALETTE).palette(2), before);
++    }
++
+     fn rgb_guard_source(width: u16, height: u16) -> Animation {
+         let colours = [
+             Px::opaque(0, 255, 1),

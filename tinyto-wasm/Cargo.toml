@@ -1,0 +1,39 @@
+[package]
+name = "tinyto-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+description = "Modular browser/WASI WebAssembly bindings for Tinyto with per-format Cargo features"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["gif", "jpeg", "webp", "tiff", "brotli", "zstd", "xz", "sevenzip"]
+gif = ["tinyto/gif"]
+png = ["tinyto/png"]
+apng = ["tinyto/apng"]
+jpeg = ["tinyto/jpeg"]
+webp = ["tinyto/webp"]
+avif = ["tinyto/avif"]
+jxl = ["tinyto/jxl"]
+tiff = ["tinyto/tiff"]
+bmp = ["tinyto/bmp"]
+brotli = ["tinyto/brotli"]
+bzip2 = ["tinyto/bzip2"]
+zstd = ["tinyto/zstd"]
+xz = ["tinyto/xz"]
+sevenzip = ["tinyto/sevenzip"]
+
+[dependencies]
+tinyto = { path = "../tinyto", default-features = false }
+wasm-bindgen = "0.2.100"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

@@ -1,0 +1,15 @@
+[package]
+name = "tinylzma"
+description = "Pure-Rust LZMA/LZMA2 codec with lossless XZ and 7z archive recompressors"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[features]
+default = ["xz", "sevenzip"]
+xz = []
+sevenzip = []
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1.12.0"

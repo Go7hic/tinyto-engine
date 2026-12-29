@@ -1,0 +1,41 @@
+[workspace]
+members = [
+  "crates/tinyimg-entropy",
+  "crates/tinypng",
+  "crates/tinyjpeg",
+  "crates/tinywebp",
+  "crates/tinyavif",
+  "crates/tinyjxl",
+  "crates/tinytiff",
+  "crates/tinydng",
+  "crates/tinybmp",
+  "crates/tinyheic",
+  "crates/tinyhevc",
+  "crates/tinybrotli",
+  "crates/tinybzip2",
+  "crates/tinyzstd",
+  "crates/tinylzma",
+  "crates/tinyjbig2",
+  "crates/tinyaudio",
+  "tinygif",
+  "tinyimg",
+  "tinymedia/hevc",
+  "tinyto",
+  "tinyto-ffi",
+]
+exclude = [
+  "tinygif/wasm",
+  "tinygif/fuzz",
+  "tinyto-wasm",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "AGPL-3.0-only"
+version = "0.1.0"
+
+# Dependencies build optimized in dev and test profiles: codecs and SSIMULACRA2
+# are far too slow unoptimized for the test suite.
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,29 @@
+diff --git a/src/search.rs b/src/search.rs
+index 998b719..62f2ceb 100644
+--- a/src/search.rs
++++ b/src/search.rs
+@@ -2843,6 +2843,24 @@ impl State {
+         ks: Vec<i32>,
+         max: i32,
+     ) -> Result<(), Error> {
++        // Serial builds can consume feedback before paying for the third scout.
++        // Keep two points for the fit and use the strict early-round stopping policy.
++        #[cfg(not(feature = "parallel"))]
++        if ks.len() == 3 && !plan::lambda_independent(job) {
++            let mut ordered = ks;
++            ordered.sort_unstable();
++            ordered.swap(0, 1);
++            for (at, k) in ordered.into_iter().enumerate() {
++                if self.stopped {
++                    break;
++                }
++                if at == 2 && matches!(next_round(&self.ledger, &self.tried, max, 2), Next::Done) {
++                    break;
++                }
++                self.round_inner::<true>(job, judge, vec![k], max)?;
++            }
++            return Ok(());
++        }
+         self.round_inner::<true>(job, judge, ks, max)
+     }
+ 

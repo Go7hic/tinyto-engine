@@ -1,0 +1,72 @@
+diff --git a/src/plan.rs b/src/plan.rs
+index 4ac0824..9766c48 100644
+--- a/src/plan.rs
++++ b/src/plan.rs
+@@ -39,6 +39,18 @@ use crate::{Compat, Effort, Stop};
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub(crate) struct LambdaIndex(pub u16);
+ 
++/// A stationary opaque region can retain its prior quantization even in a busy animation.
++/// Require both neighbours and exclude motion halos so flashes and moving edges are redrawn.
++fn temporal_anchor(analysis: &Analysis, frame: usize, pixel: usize) -> bool {
++    frame > 0
++        && frame + 1 < analysis.frames()
++        && analysis.ids[frame][pixel] != 0
++        && analysis.ids[frame - 1][pixel] == analysis.ids[frame][pixel]
++        && analysis.ids[frame + 1][pixel] == analysis.ids[frame][pixel]
++        && !analysis.moving[frame][pixel]
++        && !analysis.moving[frame + 1][pixel]
++}
++
+ impl LambdaIndex {
+     /// The index whose λ is 1.
+     const UNIT: i32 = 64;
+@@ -1138,7 +1150,8 @@ fn encode_once_priced<const REUSE_FAST: bool, const JOIN_HOLDS: bool, const DISP
+                 let [r, g, b, _] = shown_word.to_le_bytes();
+                 let rgb_error = percept::rgb_error2([r, g, b], analysis.rgb[id]);
+                 ruin_rgb[p] = rgb_error > SCREEN_ERROR_CEILING;
+-                let settled = t > 0 && analysis.quiet && {
++                let stable_background = !ruin_rgb[p] && temporal_anchor(analysis, t, p);
++                let settled = t > 0 && (analysis.quiet || stable_background) && {
+                     let before = analysis.ids[t - 1][p] as usize;
+                     before != 0 && {
+                         let a = prepared.lab_f[before];
+@@ -1816,6 +1829,38 @@ fn encode_once_priced<const REUSE_FAST: bool, const JOIN_HOLDS: bool, const DISP
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn temporal_anchor_excludes_motion_flashes_alpha_and_endpoints() {
++        let mut builder = Animation::builder(48, 24);
++        for frame in 0..5 {
++            let mut pixels = vec![Px::opaque(100, 100, 100); 48 * 24];
++            for y in 0..24 {
++                for x in 0..24 {
++                    pixels[y * 48 + x] = Px::opaque(frame * 40, 20, 80);
++                }
++            }
++            if frame == 2 {
++                pixels[8 * 48 + 40] = Px::opaque(250, 250, 250);
++                pixels[43] = Px::TRANSPARENT;
++            }
++            builder
++                .push_pixels(pixels, PlayedDelay::from_centiseconds(7))
++                .unwrap();
++        }
++        let source = builder.finish().unwrap();
++        let analysis = Analysis::new(&source);
++        assert!(!analysis.quiet);
++        let stable = 23 * 48 + 47;
++        assert!(temporal_anchor(&analysis, 2, stable));
++        assert!(!temporal_anchor(&analysis, 0, stable));
++        assert!(!temporal_anchor(&analysis, 4, stable));
++        for frame in [1, 2, 3] {
++            assert!(!temporal_anchor(&analysis, frame, 8 * 48 + 40));
++            assert!(!temporal_anchor(&analysis, frame, 43));
++        }
++        assert!(!temporal_anchor(&analysis, 2, 8 * 48 + 39));
++    }
++
+     #[test]
+     fn opaque_full_canvas_encode_drops_the_unused_global_slot() {
+         for colours in [4usize, 16, 64, 128] {

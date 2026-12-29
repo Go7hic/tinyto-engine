@@ -1,0 +1,180 @@
+diff --git a/src/search.rs b/src/search.rs
+index 721c03b..9154ca3 100644
+--- a/src/search.rs
++++ b/src/search.rs
+@@ -2594,14 +2594,33 @@ impl State {
+     }
+ 
+     fn temporal_candidate(&mut self, job: &Job<'_>, judge: &dyn Judge) -> Result<(), Error> {
+-        let started = std::time::Instant::now();
+-        let Some(mapped) = temporal::stable_runs(job.source, job.analysis)? else {
+-            if std::env::var_os("TINYGIF_TRACE").is_some() {
+-                eprintln!("temporal stable runs: no mapped changes");
++        if let Some(mapped) = temporal::stable_runs(job.source, job.analysis)? {
++            self.temporal_mapped_candidate(job, judge, &mapped)?;
++            if !self.stopped
++                && (1..job.source.frame_count()).any(|t| {
++                    job.source.frame(t).expect("in range").1
++                        != job.source.frame(0).expect("nonempty").1
++                })
++            {
++                if let Some(weighted) = temporal::duration_runs(job.source, job.analysis)? {
++                    // Equal representatives need no second search, even if delays differ.
++                    if (0..weighted.frame_count()).any(|t| weighted.frame(t) != mapped.frame(t)) {
++                        self.temporal_mapped_candidate(job, judge, &weighted)?;
++                    }
++                }
+             }
+-            return Ok(());
+-        };
+-        if judge.rejects_exact_preview(&mapped) {
++        }
++        Ok(())
++    }
++
++    fn temporal_mapped_candidate(
++        &mut self,
++        job: &Job<'_>,
++        judge: &dyn Judge,
++        mapped: &Animation,
++    ) -> Result<(), Error> {
++        let started = std::time::Instant::now();
++        if judge.rejects_exact_preview(mapped) {
+             if std::env::var_os("TINYGIF_TRACE").is_some() {
+                 eprintln!(
+                     "temporal stable runs: rejected in {} ms",
+@@ -2610,14 +2629,14 @@ impl State {
+             }
+             return Ok(());
+         }
+-        let mapped_analysis = Analysis::new(&mapped);
++        let mapped_analysis = Analysis::new(mapped);
+         let tree = PaletteTree::new(&mapped_analysis, crate::palette::MAX_PALETTE);
+         let k = crate::plan::search_for(job.effort).k;
+         let Some(prepared) = Prepared::new(&mapped_analysis, &tree, k) else {
+             return Ok(());
+         };
+         let mapped_job = Job {
+-            source: &mapped,
++            source: mapped,
+             analysis: &mapped_analysis,
+             prepared: &prepared,
+             blocks: job.blocks,
+diff --git a/src/temporal.rs b/src/temporal.rs
+index a5d5af1..7d8b109 100644
+--- a/src/temporal.rs
++++ b/src/temporal.rs
+@@ -14,10 +14,36 @@ use crate::Error;
+ pub(crate) fn stable_runs(
+     source: &Animation,
+     analysis: &Analysis,
++) -> Result<Option<Animation>, Error> {
++    stable_runs_with_weights(source, analysis, false)
++}
++
++/// Prefer the observed colour closest to the time-weighted mean. This is an
++/// additional candidate; the original source still defines quality and timing.
++pub(crate) fn duration_runs(
++    source: &Animation,
++    analysis: &Analysis,
++) -> Result<Option<Animation>, Error> {
++    stable_runs_with_weights(source, analysis, true)
++}
++
++fn stable_runs_with_weights(
++    source: &Animation,
++    analysis: &Analysis,
++    duration_weighted: bool,
+ ) -> Result<Option<Animation>, Error> {
+     let (width, height) = source.canvas();
+     let pixels = usize::from(width) * usize::from(height);
+     let frames = source.frame_count();
++    let weights = (0..frames)
++        .map(|t| {
++            if duration_weighted {
++                u64::from(source.frame(t).expect("in range").1.centiseconds())
++            } else {
++                1
++            }
++        })
++        .collect::<Vec<_>>();
+     let mut mapped = (0..frames)
+         .map(|t| source.frame(t).expect("in range").0.to_vec())
+         .collect::<Vec<_>>();
+@@ -45,10 +71,10 @@ pub(crate) fn stable_runs(
+                 for t in start..end {
+                     let rgb = analysis.rgb[analysis.ids[t][p] as usize];
+                     for c in 0..3 {
+-                        sum[c] += u64::from(rgb[c]);
++                        sum[c] += u64::from(rgb[c]) * weights[t];
+                     }
+                 }
+-                let len = (end - start) as u64;
++                let len = weights[start..end].iter().sum::<u64>();
+                 let mut best = (u128::MAX, anchor);
+                 for t in start..end {
+                     let id = analysis.ids[t][p] as usize;
+@@ -156,6 +182,63 @@ mod tests {
+         }
+     }
+ 
++    fn weighted_source(values: &[(u8, u16)], repeat: crate::Repeat) -> Animation {
++        let mut builder = Animation::builder(2, 1).repeat(repeat);
++        for &(red, delay) in values {
++            builder
++                .push_pixels(
++                    vec![Px::opaque(red, 30, 40), Px::TRANSPARENT],
++                    PlayedDelay::from_centiseconds(delay),
++                )
++                .unwrap();
++        }
++        builder.finish().unwrap()
++    }
++
++    #[test]
++    fn duration_representative_preserves_timing_alpha_and_repeat() {
++        for repeat in [
++            crate::Repeat::Once,
++            crate::Repeat::Infinite,
++            crate::Repeat::Times(3),
++        ] {
++            let source = weighted_source(&[(28, 2), (31, u16::MAX), (25, 2)], repeat);
++            let analysis = Analysis::new(&source);
++            let plain = stable_runs(&source, &analysis).unwrap().unwrap();
++            let weighted = duration_runs(&source, &analysis).unwrap().unwrap();
++            assert_eq!(weighted.repeat(), source.repeat());
++            for t in 0..3 {
++                assert_eq!(plain.frame(t).unwrap().0[0], Px::opaque(28, 30, 40));
++                let (pixels, delay) = weighted.frame(t).unwrap();
++                assert_eq!(pixels, &[Px::opaque(31, 30, 40), Px::TRANSPARENT]);
++                assert_eq!(delay, source.frame(t).unwrap().1);
++            }
++        }
++    }
++
++    #[test]
++    fn equal_delays_match_and_splitting_a_hold_does_not_change_the_representative() {
++        let source = weighted_source(&[(28, 7), (31, 7), (25, 7)], crate::Repeat::Once);
++        let analysis = Analysis::new(&source);
++        let plain = stable_runs(&source, &analysis).unwrap().unwrap();
++        let weighted = duration_runs(&source, &analysis).unwrap().unwrap();
++        for t in 0..3 {
++            assert_eq!(plain.frame(t), weighted.frame(t));
++        }
++        for values in [
++            vec![(28, 2), (31, 100), (25, 2)],
++            vec![(28, 2), (31, 50), (31, 50), (25, 2)],
++        ] {
++            let source = weighted_source(&values, crate::Repeat::Once);
++            let weighted = duration_runs(&source, &Analysis::new(&source))
++                .unwrap()
++                .unwrap();
++            for t in 0..values.len() {
++                assert_eq!(weighted.frame(t).unwrap().0[0], Px::opaque(31, 30, 40));
++            }
++        }
++    }
++
+     #[test]
+     fn spatial_median_removes_only_a_small_isolated_shade() {
+         let mut builder = Animation::builder(5, 5);

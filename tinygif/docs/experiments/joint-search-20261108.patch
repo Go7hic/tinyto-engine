@@ -1,0 +1,99 @@
+diff --git a/src/search.rs b/src/search.rs
+index 721c03b..f82bff8 100644
+--- a/src/search.rs
++++ b/src/search.rs
+@@ -1094,6 +1094,9 @@ fn run_inner<const PALETTE_OVERLAP: bool>(
+                 state.ledger.keep(winner.bytes, winner.verdict, false);
+             }
+         }
++        if !state.stopped {
++            state.joint_palette_candidate(&job, &tree, judge)?;
++        }
+         let mut alternatives = Vec::new();
+         for (_, bytes) in state.frame_probes.unwrap_or_default() {
+             if let Some((_, verdict)) = state
+@@ -1668,6 +1671,84 @@ fn compact_quality_probes(
+ }
+ 
+ impl State {
++    /// The narrower palette needs its own quality curve. Probe the two smaller
++    /// code-width boundaries after the ordinary search so its winner survives.
++    fn joint_palette_candidate(
++        &mut self,
++        job: &Job<'_>,
++        tree: &PaletteTree,
++        judge: &dyn Judge,
++    ) -> Result<(), Error> {
++        let work = job.analysis.width as u64
++            * job.analysis.height as u64
++            * job.source.frame_count() as u64;
++        if job.effort == crate::Effort::Fast
++            || job.source.frame_count() < 2
++            || work > 2_000_000
++            || !(257..=4096).contains(&job.analysis.rgb.len())
++        {
++            return Ok(());
++        }
++        let Some(anchor) = self.ledger.lowest_passing().or_else(|| {
++            self.ledger
++                .points
++                .iter()
++                .max_by_key(|point| point.k)
++                .copied()
++        }) else {
++            return Ok(());
++        };
++        for cut in [127, 63] {
++            let Some(prepared) = Prepared::with_cut(job.analysis, tree, job.prepared.k, cut) else {
++                continue;
++            };
++            if prepared.palette.colours == job.prepared.palette.colours {
++                continue;
++            }
++            let reduced = Job {
++                prepared: &prepared,
++                ..*job
++            };
++            let mut curve = Ledger::new(self.ledger.cap);
++            let mut k = anchor.k;
++            for round in 0..2 {
++                let result = match probe(&reduced, judge, k, &self.known) {
++                    Ok(result) => result,
++                    Err(Error::Stopped) => {
++                        self.stopped = true;
++                        return Ok(());
++                    }
++                    Err(error) => return Err(error),
++                };
++                self.encodes += 1;
++                self.known
++                    .push((fingerprint(&result.bytes), result.verdict));
++                curve.record(result);
++                if round == 1 {
++                    break;
++                }
++                let Some(aim) = curve.estimate_index(AIM_MARGIN) else {
++                    break;
++                };
++                let next = LambdaIndex::clamped((aim.round() as i32).clamp(k - 16, k + 16));
++                if i32::from(next.0) == k {
++                    break;
++                }
++                k = i32::from(next.0);
++            }
++            self.ledger.judged += curve.judged;
++            if let Some(winner) = curve.winner {
++                self.ledger.keep(winner.bytes, winner.verdict, false);
++            }
++            if let Some(size) = curve.over_cap {
++                if self.ledger.over_cap.is_none_or(|old| size < old) {
++                    self.ledger.over_cap = Some(size);
++                }
++            }
++        }
++        Ok(())
++    }
++
+     /// Fit lambda separately for a narrower global palette. Its points must never enter the
+     /// ordinary palette's score curve. Three rounds bound the extra work; only a smaller file
+     /// passing the same byte judge can displace the existing winner.

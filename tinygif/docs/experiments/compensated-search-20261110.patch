@@ -1,0 +1,616 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index a384922..0df5a52 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -741,6 +741,7 @@ pub mod tooling {
+         /// The GIF at λ = 2^((index - 64) / 16), index 0..=160.
+         pub fn encode_at(&self, lambda_index: u16) -> Result<Vec<u8>, Error> {
+             let job = Job {
++                selected_error: false,
+                 source: self.source,
+                 analysis: &self.analysis,
+                 prepared: &self.prepared,
+diff --git a/src/lzw/rd_parse.rs b/src/lzw/rd_parse.rs
+index 172657e..7e55ae0 100644
+--- a/src/lzw/rd_parse.rs
++++ b/src/lzw/rd_parse.rs
+@@ -47,6 +47,11 @@ fn sub(a: V3, b: V3) -> V3 {
+     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+ }
+ 
++#[inline(always)]
++fn selected_carry(target: V3, selected: V3, gain: f32) -> V3 {
++    sub(target, selected).map(|e| (e.clamp(-CLAMP, CLAMP) * gain) * (7.0 / 16.0))
++}
++
+ #[inline(always)]
+ fn d2(e: V3) -> f32 {
+     e[0] * e[0] + e[1] * e[1] + e[2] * e[2]
+@@ -77,6 +82,7 @@ impl Search {
+ }
+ 
+ pub(crate) struct Params {
++    pub selected_error: bool,
+     pub lambda: f32,
+     /// Share of a pixel's error handed on by diffusion.
+     pub gain: f32,
+@@ -299,6 +305,8 @@ struct Ctx<'a> {
+     lambda: f32,
+     /// Share of the error a search branch carries to the next pixel: gain * 7/16.
+     carry_share: f32,
++    selected_error: bool,
++    gain: f32,
+     t: u8,
+     free: &'a [FreeSymbols],
+     distances: &'a Distances,
+@@ -403,7 +411,9 @@ fn evaluate<const BOUNDED: bool, const DIFFUSE: bool>(
+             if BOUNDED && (width + cx.lambda * distortion) / symbols.len() as f32 >= ceiling {
+                 return None;
+             }
+-            c = if DIFFUSE {
++            c = if DIFFUSE && cx.selected_error {
++                selected_carry(v, cx.tables.palette[usize::from(symbol)], cx.gain)
++            } else if DIFFUSE {
+                 let near = nearest_error(cx.tables, cx.distances, id, cx.k, v);
+                 [
+                     near[0].clamp(-CLAMP, CLAMP) * cx.carry_share,
+@@ -722,7 +732,11 @@ fn expand<const DIFFUSE: bool>(
+                     d: weight * distances[n],
+                     code,
+                     symbol,
+-                    carry,
++                    carry: if DIFFUSE && cx.selected_error {
++                        selected_carry(v, cx.tables.palette[usize::from(symbol)], cx.gain)
++                    } else {
++                        carry
++                    },
+                 };
+                 count += 1;
+             }
+@@ -917,6 +931,13 @@ fn zero_diffusion(field: &Field<'_>, tables: &Tables<'_>, params: &Params) -> bo
+         if seen[id / 64] & bit != 0 {
+             continue;
+         }
++        if params.selected_error
++            && tables.shortlist[id * params.search.k..(id + 1) * params.search.k]
++                .iter()
++                .any(|&symbol| tables.palette[usize::from(symbol)] != tables.lab[id])
++        {
++            return false;
++        }
+         let symbol = tables.shortlist[id * params.search.k];
+         let target = tables.lab[id];
+         let colour = tables.palette[usize::from(symbol)];
+@@ -1165,6 +1186,8 @@ fn parse_frame_diffusion<const BULK_T: bool, const STREAM: bool, const DIFFUSE:
+         tables,
+         lambda: params.lambda,
+         carry_share,
++        selected_error: params.selected_error,
++        gain: params.gain,
+         t,
+         free,
+         distances,
+@@ -1426,7 +1449,11 @@ fn parse_frame_diffusion<const BULK_T: bool, const STREAM: bool, const DIFFUSE:
+                         target[1] + c[1] + d[1],
+                         target[2] + c[2] + d[2],
+                     ];
+-                    let e = nearest_error(tables, cx.distances, id, k, v);
++                    let e = if params.selected_error {
++                        sub(v, tables.palette[usize::from(symbol)])
++                    } else {
++                        nearest_error(tables, cx.distances, id, k, v)
++                    };
+                     let share = [
+                         e[0].clamp(-CLAMP, CLAMP) * params.gain,
+                         e[1].clamp(-CLAMP, CLAMP) * params.gain,
+@@ -1476,6 +1503,92 @@ mod tests {
+     use crate::lzw::pack;
+     use crate::testutil::{decode_indices, Rng};
+ 
++    #[test]
++    fn selected_symbol_carry_agrees_between_expansion_and_evaluation() {
++        let field = Field {
++            width: 3,
++            ids: &[0, 0, 0],
++            class: &[FREE, MUST_T, NO_T],
++            weight: &[1.0; 3],
++            screen_error: &[0.0; 3],
++        };
++        let tables = Tables {
++            lab: &[[50.0, 0.0, 0.0]],
++            shortlist: &[0, 1],
++            palette: &[[50.0, 0.0, 0.0], [70.0, -40.0, 3.0]],
++        };
++        let distances = Distances::default();
++        let cx = Ctx {
++            n: 3,
++            w: 3,
++            k: 2,
++            field: &field,
++            tables: &tables,
++            lambda: 1.0,
++            gain: 0.6,
++            carry_share: 0.6 * 7.0 / 16.0,
++            selected_error: true,
++            t: 2,
++            free: &[],
++            distances: &distances,
++        };
++        let mut dict = Dict::new();
++        dict.reset(4, 2);
++        let mut level = Level::new();
++        let diff = [[0.0; 3]; 3];
++        expand::<true>(&cx, &dict, &diff, &mut level, 0, true);
++        for kid in &level.kids[..level.count] {
++            let (_, carry, _) = evaluate::<false, true>(
++                &cx,
++                &diff,
++                &[kid.symbol],
++                0,
++                0,
++                [0.0; 3],
++                3.0,
++                f32::INFINITY,
++            )
++            .unwrap();
++            assert_eq!(carry, kid.carry);
++        }
++        let changed = level.kids[..level.count]
++            .iter()
++            .find(|kid| kid.symbol == 1)
++            .unwrap();
++        for (actual, expected) in changed.carry.iter().zip([-3.9375, 3.9375, -0.7875]) {
++            assert!((actual - expected).abs() < 0.000001);
++        }
++        assert_eq!(
++            level.kids[..level.count]
++                .iter()
++                .find(|kid| kid.symbol == 0)
++                .unwrap()
++                .carry,
++            [0.0; 3]
++        );
++        let (_, carry, _) =
++            evaluate::<false, true>(&cx, &diff, &[1, 2], 0, 0, [0.0; 3], 3.0, f32::INFINITY)
++                .unwrap();
++        assert_eq!(carry, [0.0; 3]);
++        assert!(
++            evaluate::<false, true>(&cx, &diff, &[1], 1, 1, [0.0; 3], 3.0, f32::INFINITY).is_none()
++        );
++        assert!(
++            evaluate::<false, true>(&cx, &diff, &[2], 2, 2, [0.0; 3], 3.0, f32::INFINITY).is_none()
++        );
++        let params = Params {
++            lambda: 1.0,
++            gain: 0.6,
++            selected_error: true,
++            min_code_size: 2,
++            t: 2,
++            eager_clear: false,
++            search: Search::new(2, 16, 1),
++            free_bits: 0.5,
++        };
++        assert!(!zero_diffusion(&field, &tables, &params));
++    }
++
+     #[test]
+     fn direct_dictionary_keeps_first_entry_and_clears_by_generation() {
+         let mut dict = Dict::new();
+@@ -1612,6 +1725,7 @@ mod tests {
+         for eager_clear in [false, true] {
+             for lambda in [0.0, 0.03, 1.2] {
+                 let params = Params {
++                    selected_error: false,
+                     lambda,
+                     gain: 0.75,
+                     min_code_size: s.mcs,
+@@ -1687,6 +1801,7 @@ mod tests {
+             palette: &s.palette,
+         };
+         let params = Params {
++            selected_error: false,
+             lambda: 0.3,
+             gain: 0.75,
+             min_code_size: s.mcs,
+@@ -1800,6 +1915,7 @@ mod tests {
+             palette: &setup.palette,
+         };
+         let params = Params {
++            selected_error: false,
+             lambda,
+             gain: 0.6,
+             min_code_size: setup.mcs,
+@@ -1906,6 +2022,7 @@ mod tests {
+                     for free_bits in [-0.1, 0.5] {
+                         for lambda in [0.02, 2.0] {
+                             let params = Params {
++                                selected_error: false,
+                                 lambda,
+                                 gain: 0.6,
+                                 min_code_size: s.mcs,
+@@ -2133,6 +2250,7 @@ mod tests {
+                 };
+                 for lambda in [0.0, 0.02, 2.0, 64.0, f32::INFINITY] {
+                     let params = Params {
++                        selected_error: false,
+                         lambda,
+                         gain: 0.6,
+                         min_code_size: 5,
+@@ -2176,6 +2294,7 @@ mod tests {
+                     [(0.02, 1, false), (2.0, 4, false), (64.0, 1, true)]
+                 {
+                     let params = Params {
++                        selected_error: false,
+                         lambda,
+                         gain: 0.6,
+                         min_code_size: s.mcs,
+@@ -2243,6 +2362,7 @@ mod tests {
+                     palette: &s.palette,
+                 };
+                 let params = Params {
++                    selected_error: false,
+                     lambda: 2.0,
+                     gain: 0.6,
+                     min_code_size: s.mcs,
+@@ -2396,6 +2516,8 @@ mod tests {
+                 };
+                 for lambda in [0.0, 0.0625, 1.0, 64.0] {
+                     let cx = Ctx {
++                        selected_error: false,
++                        gain: 0.6,
+                         n: ids.len(),
+                         w: width as u32,
+                         k: 2,
+@@ -2474,6 +2596,7 @@ mod tests {
+                     ] {
+                         for budget in [0, k + 1, 16, 48, 64] {
+                             let params = Params {
++                                selected_error: false,
+                                 lambda,
+                                 gain: 0.6,
+                                 min_code_size: s.mcs,
+@@ -2548,6 +2671,7 @@ mod tests {
+             palette: &s.palette,
+         };
+         let params = Params {
++            selected_error: false,
+             lambda: 1.0,
+             gain: 0.6,
+             min_code_size: s.mcs,
+diff --git a/src/plan.rs b/src/plan.rs
+index 4ac0824..741163e 100644
+--- a/src/plan.rs
++++ b/src/plan.rs
+@@ -118,6 +118,7 @@ pub(crate) fn search_for(effort: Effort) -> Search {
+ 
+ /// What a probe needs besides λ.
+ pub(crate) struct Job<'a> {
++    pub selected_error: bool,
+     pub source: &'a Animation,
+     pub analysis: &'a Analysis,
+     pub prepared: &'a Prepared,
+@@ -560,6 +561,7 @@ fn trial_cost(
+         },
+     };
+     let params = Params {
++        selected_error: false,
+         lambda: input.lambda,
+         gain: DITHER_GAIN,
+         min_code_size: view.min_code_size(),
+@@ -1004,6 +1006,7 @@ fn encode_once_priced<const REUSE_FAST: bool, const JOIN_HOLDS: bool, const DISP
+         let mut search = base_search;
+         search.k = view.k;
+         Params {
++            selected_error: job.selected_error,
+             lambda: lam,
+             gain: DITHER_GAIN,
+             min_code_size: view.min_code_size(),
+@@ -1838,6 +1841,7 @@ mod tests {
+             let tree = PaletteTree::new(&analysis, palette::MAX_PALETTE);
+             let prepared = Prepared::new(&analysis, &tree, 8).unwrap();
+             let job = Job {
++                selected_error: false,
+                 source: &source,
+                 analysis: &analysis,
+                 prepared: &prepared,
+@@ -1974,6 +1978,7 @@ mod tests {
+         let tree = PaletteTree::new(&analysis, palette::MAX_PALETTE);
+         let prepared = Prepared::new(&analysis, &tree, search_for(Effort::Fast).k).unwrap();
+         let job = Job {
++            selected_error: false,
+             source: &source,
+             analysis: &analysis,
+             prepared: &prepared,
+@@ -2135,6 +2140,7 @@ mod tests {
+         for effort in [Effort::Fast, Effort::Normal, Effort::Max] {
+             for compat in [Compat::Default, Compat::Conservative] {
+                 let job = Job {
++                    selected_error: false,
+                     source: &source,
+                     analysis: &analysis,
+                     prepared: &prepared,
+@@ -2248,6 +2254,7 @@ mod tests {
+                     let prepared =
+                         Prepared::with_cut(&analysis, &tree, search_for(effort).k, cut).unwrap();
+                     let job = Job {
++                        selected_error: false,
+                         source: &source,
+                         analysis: &analysis,
+                         prepared: &prepared,
+@@ -2412,6 +2419,7 @@ mod tests {
+                 let prepared = Prepared::new(&analysis, &tree, search_for(effort).k).unwrap();
+                 for compat in [Compat::Default, Compat::Conservative] {
+                     let job = Job {
++                        selected_error: false,
+                         source: &source,
+                         analysis: &analysis,
+                         prepared: &prepared,
+@@ -2516,6 +2524,7 @@ mod tests {
+                 let prepared = Prepared::new(&analysis, &tree, search_for(effort).k).unwrap();
+                 for compat in [Compat::Default, Compat::Conservative] {
+                     let job = Job {
++                        selected_error: false,
+                         source: &source,
+                         analysis: &analysis,
+                         prepared: &prepared,
+@@ -2618,6 +2627,7 @@ mod tests {
+                     let prepared = Prepared::new(&analysis, &tree, search_for(effort).k).unwrap();
+                     for compat in [Compat::Default, Compat::Conservative] {
+                         let job = Job {
++                            selected_error: false,
+                             source: &source,
+                             analysis: &analysis,
+                             prepared: &prepared,
+@@ -2680,6 +2690,7 @@ mod tests {
+             let prepared = Prepared::new(&analysis, &tree, search_for(effort).k).unwrap();
+             for compat in [Compat::Default, Compat::Conservative] {
+                 let job = Job {
++                    selected_error: false,
+                     source: &source,
+                     analysis: &analysis,
+                     prepared: &prepared,
+@@ -2737,6 +2748,7 @@ mod tests {
+                     let prepared = Prepared::new(&analysis, &tree, search_for(effort).k).unwrap();
+                     for compat in [Compat::Default, Compat::Conservative] {
+                         let job = Job {
++                            selected_error: false,
+                             source: &source,
+                             analysis: &analysis,
+                             prepared: &prepared,
+@@ -2801,6 +2813,7 @@ mod tests {
+             assert_eq!(prepared.palette.colours.len(), colours.len());
+             assert!(prepared.nearest_d2.iter().all(|&d| d == 0.0));
+             let job = Job {
++                selected_error: false,
+                 source: &source,
+                 analysis: &analysis,
+                 prepared: &prepared,
+@@ -2821,6 +2834,7 @@ mod tests {
+         let mut prepared = Prepared::new(&analysis, &tree, 8).unwrap();
+         let eligible = |prepared: &Prepared| {
+             lambda_independent(&Job {
++                selected_error: false,
+                 source: &source,
+                 analysis: &analysis,
+                 prepared,
+@@ -2839,6 +2853,7 @@ mod tests {
+         prepared.palette_f[0][0] -= 0.0625;
+         let different = one_colour_masks(17, 13, Px::opaque(26, 70, 110));
+         assert!(!lambda_independent(&Job {
++            selected_error: false,
+             source: &different,
+             analysis: &analysis,
+             prepared: &prepared,
+@@ -3055,6 +3070,7 @@ mod tests {
+                 let prepared = Prepared::new(&analysis, &tree, search_for(effort).k).unwrap();
+                 for compat in [Compat::Default, Compat::Conservative] {
+                     let job = Job {
++                        selected_error: false,
+                         source: &source,
+                         analysis: &analysis,
+                         prepared: &prepared,
+@@ -3164,6 +3180,7 @@ mod tests {
+         let tree = PaletteTree::new(&analysis, 1);
+         let prepared = Prepared::with_cut(&analysis, &tree, 1, 1).unwrap();
+         let job = Job {
++            selected_error: false,
+             source: &source,
+             analysis: &analysis,
+             prepared: &prepared,
+diff --git a/src/search.rs b/src/search.rs
+index 998b719..a62cb2a 100644
+--- a/src/search.rs
++++ b/src/search.rs
+@@ -707,6 +707,7 @@ fn reduced_first(
+         return Ok(None);
+     };
+     let reduced = Job {
++        selected_error: false,
+         prepared: &prepared,
+         ..*job
+     };
+@@ -864,6 +865,7 @@ fn run_inner<const PALETTE_OVERLAP: bool>(
+             && hint.is_some_and(|target| target <= 75.0)
+             && prepared.guard_exact_rgb(&analysis);
+         let job = Job {
++            selected_error: false,
+             source,
+             analysis: &analysis,
+             prepared: &prepared,
+@@ -1094,6 +1096,48 @@ fn run_inner<const PALETTE_OVERLAP: bool>(
+                 state.ledger.keep(winner.bytes, winner.verdict, false);
+             }
+         }
++        // Fit compensation independently: its scores cannot describe the original curve.
++        if !state.stopped && job.effort != crate::Effort::Fast {
++            if let Some(pass) = state.ledger.lowest_passing() {
++                let alternative = Job {
++                    selected_error: true,
++                    ..job
++                };
++                let cap = state
++                    .ledger
++                    .winner
++                    .as_ref()
++                    .map(|w| w.bytes.len().saturating_sub(1))
++                    .or(state.ledger.cap);
++                let mut compensated = State {
++                    ledger: Ledger::new(cap),
++                    tried: Vec::new(),
++                    known: state.known.clone(),
++                    frame_probes: None,
++                    encodes: 0,
++                    stopped: false,
++                };
++                compensated.round(
++                    &alternative,
++                    judge,
++                    vec![pass.k - 16, pass.k, pass.k + 16],
++                    max,
++                )?;
++                if !compensated.stopped {
++                    if let Next::Probe(ks) =
++                        next_round(&compensated.ledger, &compensated.tried, max, 2)
++                    {
++                        compensated.round(&alternative, judge, ks, max)?;
++                    }
++                }
++                state.encodes += compensated.encodes;
++                state.stopped |= compensated.stopped;
++                state.ledger.judged += compensated.ledger.judged;
++                if let Some(winner) = compensated.ledger.winner {
++                    state.ledger.keep(winner.bytes, winner.verdict, false);
++                }
++            }
++        }
+         let mut alternatives = Vec::new();
+         for (_, bytes) in state.frame_probes.unwrap_or_default() {
+             if let Some((_, verdict)) = state
+@@ -1627,6 +1671,7 @@ fn compact_quality_probes(
+         return Ok(());
+     };
+     let job = Job {
++        selected_error: false,
+         source,
+         analysis: &analysis,
+         prepared: &prepared,
+@@ -1707,6 +1752,7 @@ impl State {
+             return Ok(false);
+         };
+         let reduced_job = Job {
++            selected_error: false,
+             prepared: &prepared,
+             ..*job
+         };
+@@ -2275,6 +2321,7 @@ impl State {
+             return Ok(());
+         };
+         let probe_job = Job {
++            selected_error: false,
+             prepared: &prepared,
+             effort,
+             ..*job
+@@ -2617,6 +2664,7 @@ impl State {
+             return Ok(());
+         };
+         let mapped_job = Job {
++            selected_error: false,
+             source: &mapped,
+             analysis: &mapped_analysis,
+             prepared: &prepared,
+@@ -3374,6 +3422,7 @@ mod tests {
+             let tree = PaletteTree::new(&analysis, crate::palette::MAX_PALETTE);
+             let prepared = Prepared::new(&analysis, &tree, 8).unwrap();
+             let job = Job {
++                selected_error: false,
+                 source: &source,
+                 analysis: &analysis,
+                 prepared: &prepared,
+@@ -3483,6 +3532,7 @@ mod tests {
+             let tree = PaletteTree::new(&analysis, crate::palette::MAX_PALETTE);
+             let prepared = Prepared::new(&analysis, &tree, 8).unwrap();
+             let job = Job {
++                selected_error: false,
+                 source: &source,
+                 analysis: &analysis,
+                 prepared: &prepared,
+@@ -3523,6 +3573,7 @@ mod tests {
+             assert_eq!(state.ledger.points.len(), 6);
+             assert_eq!(state.ledger.winner.unwrap().bytes, winner);
+             let stopped = Job {
++                selected_error: false,
+                 stop: Some(&Stopped),
+                 ..job
+             };
+@@ -3836,6 +3887,7 @@ mod tests {
+         let prepared =
+             Prepared::new(&analysis, &tree, plan::search_for(crate::Effort::Normal).k).unwrap();
+         let job = Job {
++            selected_error: false,
+             source: &source,
+             analysis: &analysis,
+             prepared: &prepared,
+@@ -3914,6 +3966,7 @@ mod tests {
+         let prepared =
+             Prepared::new(&analysis, &tree, plan::search_for(crate::Effort::Normal).k).unwrap();
+         let job = Job {
++            selected_error: false,
+             source: &source,
+             analysis: &analysis,
+             prepared: &prepared,
+@@ -4543,6 +4596,7 @@ mod tests {
+         let tree = PaletteTree::new(&analysis, crate::palette::MAX_PALETTE);
+         let prepared = Prepared::new(&analysis, &tree, 4).unwrap();
+         let job = Job {
++            selected_error: false,
+             source: &source,
+             analysis: &analysis,
+             prepared: &prepared,
+@@ -4671,6 +4725,7 @@ mod tests {
+         let palette_encodes = palette_cuts(true, 0, None, false).len() as u32;
+         for compat in [Compat::Default, Compat::Conservative] {
+             let job = Job {
++                selected_error: false,
+                 source: &source,
+                 analysis: &analysis,
+                 prepared: &prepared,
+@@ -4745,6 +4800,7 @@ mod tests {
+                 }
+             }
+             let stopped = Job {
++                selected_error: false,
+                 stop: Some(&Stopped),
+                 ..job
+             };
+@@ -4922,6 +4978,7 @@ mod tests {
+         let tree = PaletteTree::new(&analysis, crate::palette::MAX_PALETTE);
+         let prepared = Prepared::new(&analysis, &tree, 8).unwrap();
+         let job = Job {
++            selected_error: false,
+             source: &source,
+             analysis: &analysis,
+             prepared: &prepared,
+@@ -5057,6 +5114,7 @@ mod tests {
+         let tree = PaletteTree::new(&analysis, crate::palette::MAX_PALETTE);
+         let prepared = Prepared::new(&analysis, &tree, 8).unwrap();
+         let job = Job {
++            selected_error: false,
+             source: &source,
+             analysis: &analysis,
+             prepared: &prepared,
+@@ -5067,6 +5125,7 @@ mod tests {
+         };
+         assert!(gray_palette_scout(&job));
+         assert!(!gray_palette_scout(&Job {
++            selected_error: false,
+             effort: crate::Effort::Fast,
+             ..job
+         }));
+@@ -5188,6 +5247,7 @@ mod tests {
+         let tree = PaletteTree::new(&analysis, crate::palette::MAX_PALETTE);
+         let prepared = Prepared::new(&analysis, &tree, 8).unwrap();
+         let job = Job {
++            selected_error: false,
+             source: &source,
+             analysis: &analysis,
+             prepared: &prepared,

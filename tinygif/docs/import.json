@@ -1,0 +1,40 @@
+{
+  "origin": "Extracted from the tinygif engine in Tinyto",
+  "origin_runtime": "5688294",
+  "source_changes": {
+    "src/lib.rs": "crate-level documentation only",
+    "src/testutil.rs": "bundled-only fixture discovery"
+  },
+  "algorithm_sources_sha256": {
+    "src/analysis.rs": "e84766498ca063c5644ecbb78e3bf3d4313a0995545d64f6cf5bdc0786f143ac",
+    "src/animation.rs": "11d0ae2e236ffda7f9434a04f9fb852f59aaf0a64d6614c6e79875c6c4b1454f",
+    "src/cycle.rs": "47ada79bb3555156f487447257d9eef991a3c57bd7d63871209fb95aa38911c0",
+    "src/decode.rs": "0d4ad47d1ffdcf51d5515f36019d836af813e272a25efc5de0f9d53f43d20a22",
+    "src/disposal.rs": "0c1effc0e722cf78aff6485df97c1df95558f02fc2430560636a116a883ca128",
+    "src/exact/frame.rs": "75b4de31771ba2d91237ff9a8a4c6155d25a52d706901b15e8f2b38ea3f50f2a",
+    "src/exact/geometry.rs": "da453b37eb63a8f28a7d5887d8ba28e5067300c65cf297be41225f0971ea49df",
+    "src/exact/mod.rs": "191d48f224dcc5c3e1c992bb3d0ca7e486687658ca996dab332e52c9081d0ece",
+    "src/exact/plan.rs": "931c5111cc72d6460aee111655e380c2b8e21000bf79426d7af932b72fa8bbaf",
+    "src/exact/replay.rs": "8a53fecee621ea5527b71086c91bf1f77aa86fe080703157871e1c04ad6df392",
+    "src/exact/table.rs": "fb42ab4fb1eacb43dba19b9e330fe74782b63c20a52a713a9b11e4ce052b2c27",
+    "src/judge.rs": "0deadf325ae372dcd2ec503f02e1e06d434e35a9c15b90489dd46caf40cb4186",
+    "src/lzw/distance.rs": "00b8ba00e3cda048619eeabaeee644951f19e255e43f30b3c8e01a94b545f77e",
+    "src/lzw/exact_parse.rs": "f6a394ce8f41477e23a023045fc777b22e062de6a729d89c1f7cfcb289232ced",
+    "src/lzw/mod.rs": "51fd47d264c3905a70ba8b464a0cd96605c074c5e9574583790bae948965a684",
+    "src/lzw/packer.rs": "ac3c38face151c15118154711387499be4c2e507a013e782b3de0eebee47e5a1",
+    "src/lzw/rd_parse.rs": "4fe2f706b2859ccd362abb01de9054da9c5992cc8fdcc85842157a7a93e09bee",
+    "src/lzw/trie.rs": "cb87ec5264459b936cb9227452994cae6d8546b4b4bd912ae49692ec5f451136",
+    "src/palette.rs": "bb4083e8ef27b46738ec46354026cf2350c436d8459d27a576d9bf5ed8c1c6af",
+    "src/percept.rs": "dabb9793a2db9b066afc762171c93449fe4bca3c05fb099d44537db3534c082d",
+    "src/plan.rs": "f3aeb8a7a6c9ee5684b31386cc8df1b864dc9caca76269d255ee9e03132cda3c",
+    "src/ruler.rs": "f0b6da05032fa40d523c520f258e43e44c8c7a736a969723dc63337e78a13280",
+    "src/screen.rs": "8e1b663a903decf7fcb05fc199d833dc57566b797f6b0fed9bc67c0b01a42736",
+    "src/search.rs": "58ebd092bca5e7baf06e2acd1e809d79e531c3ba09876161d694b8c9a185ee35",
+    "src/source.rs": "fa501512e8fa95923fa06f1901f8c41e9a8a40407e98bd8f090fe385e2563dd9",
+    "src/temporal.rs": "497f5e26913aeaa823f41560dfae9f4c2dd050f5fd1b59e7b32e039884d55318",
+    "src/tests.rs": "ca3b29478afeb66072993531993e3c35c75a0250a07a68214bb123fa5726766f",
+    "src/verify.rs": "8066db6a91fe3ede793d1e3c466c12f435d10c264119e6fc1f198580263c2468",
+    "src/write.rs": "f6781008baafb82d07e79a252d61caf0a641b28577cba432d0c3de66195115ae"
+  },
+  "third_party_notices": "THIRD_PARTY_NOTICES.md"
+}

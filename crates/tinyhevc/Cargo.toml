@@ -1,0 +1,10 @@
+[package]
+name = "tinyhevc"
+description = "Rust HEVC (H.265) video encoder with content-adaptive SSIMULACRA2 rate control, MP4 muxing, and optional macOS Metal acceleration"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+tinymedia-hevc = { path = "../../tinymedia/hevc" }

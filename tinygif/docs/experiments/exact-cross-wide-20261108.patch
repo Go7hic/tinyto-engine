@@ -1,0 +1,70 @@
+diff --git a/src/exact/frame.rs b/src/exact/frame.rs
+index 83cd0be..75031fc 100644
+--- a/src/exact/frame.rs
++++ b/src/exact/frame.rs
+@@ -501,6 +501,8 @@ pub(super) fn best_parse(
+         clear: ClearPolicy::Eager,
+     };
+     let mut best: Option<(u64, Alt, u8, Vec<u16>, bool)> = None;
++    let mut wildcard_modes = [None; 2];
++    let mut wildcard_count = 0;
+     for &alt in modes {
+         spec.alt = alt;
+         spec.min_code_size = if alt == Alt::TOnly {
+@@ -510,6 +512,11 @@ pub(super) fn best_parse(
+         };
+         let Scratch { trie, cells, .. } = scratch;
+         let parsed = lzw::parse(cells, &spec, trie)?;
++        if matches!(alt, Alt::Both(_)) {
++            wildcard_modes[wildcard_count] =
++                Some((parsed.bits, alt, spec.min_code_size, parsed.filled));
++            wildcard_count += 1;
++        }
+         if best.as_ref().is_none_or(|(bits, ..)| parsed.bits < *bits) {
+             best = Some((
+                 parsed.bits,
+@@ -522,6 +529,7 @@ pub(super) fn best_parse(
+     }
+     let (mut bits, alt, min_code_size, mut codes, filled) = best?;
+     spec.min_code_size = min_code_size;
++    let mut best_clear = ClearPolicy::Eager;
+     if filled {
+         spec.alt = alt;
+         let policies: &[ClearPolicy] = match compat {
+@@ -539,6 +547,7 @@ pub(super) fn best_parse(
+                 if parsed.bits < bits {
+                     bits = parsed.bits;
+                     codes = parsed.codes;
++                    best_clear = clear;
+                 }
+             }
+         }
+@@ -553,6 +562,28 @@ pub(super) fn best_parse(
+                 if lazy.bits < bits {
+                     bits = lazy.bits;
+                     codes = lazy.codes;
++                    best_clear = spec.clear;
++                }
++            }
++        }
++    }
++    // A losing wildcard mode may benefit more from retaining its dictionary.
++    // Price one crossed candidate, using the incumbent's winning clear policy.
++    if scratch.cells.len() <= 65_536 && best_clear != ClearPolicy::Eager {
++        let rival = wildcard_modes
++            .into_iter()
++            .flatten()
++            .filter(|&(_, mode, m, saturated)| mode != alt && m == min_code_size && saturated)
++            .min_by_key(|&(cost, ..)| cost);
++        if let Some((_, mode, _, _)) = rival {
++            spec.alt = mode;
++            spec.clear = best_clear;
++            let Scratch { trie, cells, .. } = scratch;
++            if let Some(parsed) = lzw::parse(cells, &spec, trie) {
++                let table = variant.local.as_ref().map_or(0, Vec::len);
++                if wire_len(parsed.bits, table) < wire_len(bits, table) {
++                    bits = parsed.bits;
++                    codes = parsed.codes;
+                 }
+             }
+         }

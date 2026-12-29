@@ -1,0 +1,32 @@
+[package]
+name = "tinyimg"
+description = "Facade crate re-exporting Tinyto's independent per-format native image crates"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[features]
+default = ["parallel", "png", "jpeg", "bmp", "tiff", "dng"]
+all = ["parallel", "png", "apng-native", "jpeg", "bmp", "tiff", "dng", "avif-native", "jxl-native", "webp-native"]
+parallel = ["tinypng?/parallel", "tinyjxl?/parallel"]
+png = ["dep:tinypng"]
+apng-native = ["png", "tinypng/apng-native"]
+jpeg = ["dep:tinyjpeg"]
+bmp = ["png", "dep:tinybmp"]
+tiff = ["png", "dep:tinytiff"]
+dng = ["png", "dep:tinydng"]
+avif-native = ["dep:tinyavif"]
+jxl-native = ["dep:tinyjxl", "tinydng?/jxl"]
+webp-native = ["dep:tinywebp"]
+
+[dependencies]
+tinyimg-entropy = { path = "../crates/tinyimg-entropy" }
+tinypng = { path = "../crates/tinypng", default-features = false, optional = true }
+tinyjpeg = { path = "../crates/tinyjpeg", optional = true }
+tinybmp = { path = "../crates/tinybmp", optional = true }
+tinytiff = { path = "../crates/tinytiff", optional = true }
+tinydng = { path = "../crates/tinydng", default-features = false, optional = true }
+tinyavif = { path = "../crates/tinyavif", optional = true }
+tinyjxl = { path = "../crates/tinyjxl", default-features = false, optional = true }
+tinywebp = { path = "../crates/tinywebp", optional = true }

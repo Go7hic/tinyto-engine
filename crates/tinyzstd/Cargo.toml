@@ -1,0 +1,16 @@
+[package]
+name = "tinyzstd"
+description = "Pure-Rust lossless Zstandard frame recompressor preserving decoder window and checksums"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+tinyimg-entropy = { path = "../tinyimg-entropy" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1.12.0"
+
+[dev-dependencies]
+zstd = { version = "0.14.0", default-features = false }

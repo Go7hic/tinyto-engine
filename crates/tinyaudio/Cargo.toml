@@ -1,0 +1,8 @@
+[package]
+name = "tinyaudio"
+description = "Zero-dependency Rust lossless audio codec engine (FLAC frame encoder/decoder and ALAC packet optimizer)"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+
+[dependencies]

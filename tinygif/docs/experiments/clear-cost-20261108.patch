@@ -1,0 +1,414 @@
+diff --git a/src/exact/frame.rs b/src/exact/frame.rs
+index fbd8521..24128ad 100644
+--- a/src/exact/frame.rs
++++ b/src/exact/frame.rs
+@@ -557,6 +557,16 @@ pub(super) fn best_parse(
+             }
+         }
+     }
++    if filled && alt == Alt::ColourOnly && compat == Compat::Default {
++        spec.clear = ClearPolicy::Never;
++        let Scratch { trie, cells, .. } = scratch;
++        if let Some(costed) = lzw::parse_costed(cells, &spec, trie) {
++            if wire_len(costed.bits, 0) < wire_len(bits, 0) {
++                bits = costed.bits;
++                codes = costed.codes;
++            }
++        }
++    }
+     Some(Best {
+         wire: wire_len(bits, variant.local.as_ref().map_or(0, Vec::len)),
+         codes,
+@@ -566,10 +576,6 @@ pub(super) fn best_parse(
+     })
+ }
+ 
+-/// Frames whose best stream with the global table is already under this many bytes also try a
+-/// table of their own: the colours of a short frame fit fewer bits.
+-const LOCAL_TABLE_PROBE_BYTES: usize = 8192;
+-
+ pub(super) fn encode_frame(
+     req: &FrameRequest<'_>,
+     scratch: &mut Scratch,
+@@ -600,13 +606,7 @@ pub(super) fn encode_frame(
+     };
+ 
+     for local in [false, true] {
+-        if local {
+-            if let Some((b, true, _)) = &best {
+-                if b.wire >= LOCAL_TABLE_PROBE_BYTES {
+-                    continue;
+-                }
+-            }
+-        } else if req.global.is_none() {
++        if !local && req.global.is_none() {
+             continue;
+         }
+         for &with_t in &with_t_options {
+@@ -736,6 +736,96 @@ mod tests {
+     use super::super::table::Usage;
+     use super::*;
+ 
++    #[test]
++    fn a_local_table_wins_exactly_when_its_codes_are_narrower() {
++        let drawn = [
++            Px::opaque(10, 200, 30),
++            Px::opaque(200, 10, 90),
++            Px::opaque(40, 40, 220),
++            Px::opaque(230, 220, 20),
++        ];
++        let width = 150usize;
++        let mut state = 0x2545_f491u32;
++        let target: Vec<Px> = (0..width * width)
++            .map(|_| {
++                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                drawn[(state >> 24) as usize % 4]
++            })
++            .collect();
++        let screen = vec![Px::TRANSPARENT; width * width];
++        fn request<'a>(
++            target: &'a [Px],
++            screen: &'a [Px],
++            width: usize,
++            global: &'a GlobalTable,
++        ) -> FrameRequest<'a> {
++            FrameRequest {
++                target,
++                screen,
++                width,
++                rect: Rect::full(width as u16, width as u16),
++                disposal: Disposal::Keep,
++                delay: PlayedDelay::from_centiseconds(5),
++                force_t: false,
++                global: Some(global),
++                compat: Compat::Default,
++            }
++        }
++
++        // The four colours sit at the top of a 256-entry table: the global
++        // stream starts at nine bits, a table of the frame's own at three.
++        let mut usage = WordMap::default();
++        for id in 0..252u32 {
++            usage.insert(
++                Px::opaque(id as u8, (252 - id) as u8, 7).bits(),
++                Usage {
++                    frames: 1,
++                    pixels: 1_000,
++                },
++            );
++        }
++        for colour in drawn {
++            usage.insert(
++                colour.bits(),
++                Usage {
++                    frames: 1,
++                    pixels: 1,
++                },
++            );
++        }
++        let wide = GlobalTable::new(&usage).unwrap();
++        assert_eq!(wide.colours.len(), 256);
++        let encoded = encode_frame(
++            &request(&target, &screen, width, &wide),
++            &mut Scratch::new(),
++        )
++        .unwrap();
++        assert!(!encoded.uses_global);
++        assert!(encoded.frame.local.is_some());
++        assert_eq!(encoded.frame.min_code_size, 2);
++
++        // The same colours at the bottom of the table start the global stream
++        // just as narrow: no local table can repay its own bytes.
++        let mut usage = WordMap::default();
++        for colour in drawn {
++            usage.insert(
++                colour.bits(),
++                Usage {
++                    frames: 1,
++                    pixels: 1,
++                },
++            );
++        }
++        let narrow = GlobalTable::new(&usage).unwrap();
++        let encoded = encode_frame(
++            &request(&target, &screen, width, &narrow),
++            &mut Scratch::new(),
++        )
++        .unwrap();
++        assert!(encoded.uses_global);
++        assert!(encoded.frame.local.is_none());
++    }
++
+     #[test]
+     fn indexed_estimates_keep_cells_and_parse_prices() {
+         for colours in [1usize, 7, 31, 255, 256] {
+diff --git a/src/lzw/exact_parse.rs b/src/lzw/exact_parse.rs
+index 2666e57..29b3f32 100644
+--- a/src/lzw/exact_parse.rs
++++ b/src/lzw/exact_parse.rs
+@@ -198,9 +198,9 @@ fn parse_mode<const MODE: u8, const SWAP_REFERENCES: bool>(
+     // The alphabet is fixed for the whole frame, including its dictionary clears.
+     // Select storage here so wide-alphabet lookups keep the original hash kernel.
+     if (1..=7).contains(&spec.min_code_size) {
+-        parse_storage::<MODE, SWAP_REFERENCES, true, false>(cells, spec, trie)
++        parse_storage::<MODE, SWAP_REFERENCES, true, false, false>(cells, spec, trie)
+     } else {
+-        parse_storage::<MODE, SWAP_REFERENCES, false, false>(cells, spec, trie)
++        parse_storage::<MODE, SWAP_REFERENCES, false, false, false>(cells, spec, trie)
+     }
+ }
+ 
+@@ -211,20 +211,65 @@ fn parse_mode<const MODE: u8, const SWAP_REFERENCES: bool>(
+ pub(crate) fn parse_lazy(cells: &[u16], spec: &ParseSpec, trie: &mut Trie) -> Option<Parsed> {
+     debug_assert_eq!(spec.alt, Alt::ColourOnly);
+     if (1..=7).contains(&spec.min_code_size) {
+-        parse_storage::<2, true, true, true>(cells, spec, trie)
++        parse_storage::<2, true, true, true, false>(cells, spec, trie)
+     } else {
+-        parse_storage::<2, true, false, true>(cells, spec, trie)
++        parse_storage::<2, true, false, true, false>(cells, spec, trie)
+     }
+ }
+ 
+-fn fixed_match<const DIRECT: bool>(cells: &[u16], t: u8, trie: &Trie) -> Option<(u16, usize)> {
++/// A bounded rate-only reset candidate for an already fixed index plane.
++/// At saturation compare retaining the dictionary with a real fresh parse of
++/// the next window. Existing parse policies remain independent incumbents.
++pub(crate) fn parse_costed(cells: &[u16], spec: &ParseSpec, trie: &mut Trie) -> Option<Parsed> {
++    debug_assert_eq!(spec.alt, Alt::ColourOnly);
++    debug_assert_eq!(spec.clear, ClearPolicy::Never);
++    if (1..=7).contains(&spec.min_code_size) {
++        parse_storage::<2, true, true, false, true>(cells, spec, trie)
++    } else {
++        parse_storage::<2, true, false, false, true>(cells, spec, trie)
++    }
++}
++
++// This bounds work, not a compression-ratio trigger. Reset must repay its
++// 12-bit clear and dictionary rebuilding within a measured window.
++const RESET_WINDOW: usize = 4096;
++
++fn cheaper_reset<const DIRECT: bool>(
++    cells: &[u16],
++    spec: &ParseSpec,
++    current: &Trie,
++    fresh: &mut Trie,
++) -> Option<bool> {
++    let mut offset = 0;
++    let mut keep_bits = 0u64;
++    while offset < cells.len() {
++        let (_, length) =
++            fixed_match::<DIRECT>(&cells[offset..], spec.t_symbol, current, usize::MAX)?;
++        keep_bits += 12;
++        offset += length;
++    }
++    let rebuilt = parse(cells, spec, fresh)?;
++    let data_codes = rebuilt.codes.len().checked_sub(2)? as u32;
++    // A clear is sent with the OLD dictionary's width. The temporary fresh
++    // parse starts at m+1 bits instead; its end code is not part of this prefix.
++    let reset_bits = rebuilt.bits - u64::from(code_width(spec.min_code_size, data_codes)) + 12
++        - u64::from(code_width(spec.min_code_size, 0));
++    Some(reset_bits < keep_bits)
++}
++
++fn fixed_match<const DIRECT: bool>(
++    cells: &[u16],
++    t: u8,
++    trie: &Trie,
++    limit: usize,
++) -> Option<(u16, usize)> {
+     let (legal, count) = symbols::<2>(*cells.first()?, t);
+     if count == 0 {
+         return None;
+     }
+     let mut code = u16::from(legal[0]);
+     let mut len = 1;
+-    for &cell in cells.iter().skip(1).take(255) {
++    for &cell in cells.iter().skip(1).take(limit.saturating_sub(1)) {
+         let (legal, count) = symbols::<2>(cell, t);
+         if count == 0 {
+             return None;
+@@ -243,6 +288,7 @@ fn parse_storage<
+     const SWAP_REFERENCES: bool,
+     const DIRECT: bool,
+     const LAZY: bool,
++    const COSTED: bool,
+ >(
+     cells: &[u16],
+     spec: &ParseSpec,
+@@ -264,6 +310,8 @@ fn parse_storage<
+     let mut pending: Option<u16> = None;
+     let mut filled = false;
+     let mut watch = Watch::new();
++    let mut reset_probe: Option<Trie> = None;
++    let mut probe_at = 0usize;
+     let mut current_storage = [0u16; BEAM];
+     let mut next_storage = [0u16; BEAM];
+     let mut frontier = &mut current_storage;
+@@ -273,26 +321,40 @@ fn parse_storage<
+         if trie.is_full() {
+             filled = true;
+             pending = None;
+-            let send_clear = match spec.clear {
+-                ClearPolicy::Never => false,
+-                ClearPolicy::Eager => true,
+-                ClearPolicy::Forward | ClearPolicy::Retroactive => {
+-                    let here = Checkpoint {
+-                        pos,
+-                        codes: codes.len(),
+-                        bits,
+-                        emitted,
+-                    };
+-                    let trigger = watch.full_boundary(here);
+-                    if trigger && spec.clear == ClearPolicy::Retroactive {
+-                        if let Some((_, back)) = watch.best {
+-                            codes.truncate(back.codes);
+-                            bits = back.bits;
+-                            emitted = back.emitted;
+-                            pos = back.pos;
++            let send_clear = if COSTED {
++                if pos < probe_at {
++                    false
++                } else {
++                    probe_at = pos.saturating_add(RESET_WINDOW);
++                    cheaper_reset::<DIRECT>(
++                        &cells[pos..n.min(probe_at)],
++                        spec,
++                        trie,
++                        reset_probe.get_or_insert_with(Trie::new),
++                    )?
++                }
++            } else {
++                match spec.clear {
++                    ClearPolicy::Never => false,
++                    ClearPolicy::Eager => true,
++                    ClearPolicy::Forward | ClearPolicy::Retroactive => {
++                        let here = Checkpoint {
++                            pos,
++                            codes: codes.len(),
++                            bits,
++                            emitted,
++                        };
++                        let trigger = watch.full_boundary(here);
++                        if trigger && spec.clear == ClearPolicy::Retroactive {
++                            if let Some((_, back)) = watch.best {
++                                codes.truncate(back.codes);
++                                bits = back.bits;
++                                emitted = back.emitted;
++                                pos = back.pos;
++                            }
+                         }
++                        trigger
+                     }
+-                    trigger
+                 }
+             };
+             if send_clear {
+@@ -358,12 +420,13 @@ fn parse_storage<
+         }
+         let mut chosen = frontier[0];
+         if LAZY && trie.is_full() && (2..=32).contains(&depth) && pos + depth < n {
+-            let (_, next) = fixed_match::<DIRECT>(&cells[pos + depth..], spec.t_symbol, trie)?;
++            let (_, next) = fixed_match::<DIRECT>(&cells[pos + depth..], spec.t_symbol, trie, 256)?;
+             let mut coverage = depth + next;
+             let mut prefix = u16::from(first[0]);
+             let mut chosen_depth = depth;
+             for length in 1..depth {
+-                let (_, next) = fixed_match::<DIRECT>(&cells[pos + length..], spec.t_symbol, trie)?;
++                let (_, next) =
++                    fixed_match::<DIRECT>(&cells[pos + length..], spec.t_symbol, trie, 256)?;
+                 if length + next > coverage {
+                     coverage = length + next;
+                     chosen = prefix;
+@@ -406,6 +469,59 @@ fn parse_storage<
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn costed_resets_rebuild_real_streams_without_changing_fixed_indices() {
++        let mut state = 0x2483_71a5u32;
++        for m in [2, 4, 8] {
++            let mask = (1u16 << m) - 1;
++            let indices: Vec<u8> = (0..80_000)
++                .map(|p| {
++                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                    if p < 40_000 {
++                        (state >> 24) as u8 & mask as u8
++                    } else {
++                        0
++                    }
++                })
++                .collect();
++            let cells: Vec<_> = indices
++                .iter()
++                .map(|&index| {
++                    if u16::from(index) == mask {
++                        T_OK
++                    } else {
++                        HAS_COLOUR | u16::from(index)
++                    }
++                })
++                .collect();
++            let spec = ParseSpec {
++                min_code_size: m,
++                t_symbol: mask as u8,
++                alt: Alt::ColourOnly,
++                clear: ClearPolicy::Never,
++            };
++            let mut trie = Trie::new();
++            let greedy = parse(&cells, &spec, &mut trie).unwrap();
++            let costed = parse_costed(&cells, &spec, &mut trie).unwrap();
++            assert!(costed.filled);
++            assert!(costed.codes.iter().filter(|&&code| code == 1 << m).count() > 1);
++            assert!(costed.bits < greedy.bits);
++            assert_eq!(
++                crate::testutil::decode_indices(&costed.codes, m, 200, 400).unwrap(),
++                indices
++            );
++            assert_eq!(
++                super::super::packed_len(&costed.codes, m) as u64,
++                costed.bits.div_ceil(8)
++            );
++            for at in [0, 40_000, cells.len() - 1] {
++                let mut invalid = cells.clone();
++                invalid[at] = 0;
++                assert!(parse_costed(&invalid, &spec, &mut trie).is_none());
++            }
++        }
++    }
++
+     #[test]
+     fn saturated_lazy_candidates_preserve_indices_clears_and_code_widths() {
+         let mut state = 0x71a2_83b4_95c6_d7e8u64;
+diff --git a/src/lzw/mod.rs b/src/lzw/mod.rs
+index c05360c..54260f2 100644
+--- a/src/lzw/mod.rs
++++ b/src/lzw/mod.rs
+@@ -14,10 +14,10 @@ mod packer;
+ pub(crate) mod rd_parse;
+ mod trie;
+ 
+-pub(crate) use exact_parse::parse_lazy;
+ #[cfg(test)]
+ pub(crate) use exact_parse::Parsed;
+ pub(crate) use exact_parse::{parse, Alt, ClearPolicy, ParseSpec, Prefer, HAS_COLOUR, T_OK};
++pub(crate) use exact_parse::{parse_costed, parse_lazy};
+ pub(crate) use packer::BitPacker;
+ pub(crate) use trie::Trie;
+ 
+@@ -205,6 +205,15 @@ impl FixedReparse {
+                 }
+             }
+         }
++        if parsed.filled && clear == ClearPolicy::Never {
++            if let Some(costed) = parse_costed(&self.cells, &spec, &mut self.trie) {
++                if packed_len(&costed.codes, min_code_size)
++                    < packed_len(&parsed.codes, min_code_size)
++                {
++                    parsed = costed;
++                }
++            }
++        }
+         pack(&parsed.codes, min_code_size)
+     }
+ }
