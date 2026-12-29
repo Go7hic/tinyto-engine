@@ -32,7 +32,12 @@ tinyto-engine/
 │   └── tinyimg/            # Image-only facade crate
 ├── bindings/               # Cross-language bindings
 │   ├── ffi/                # C-ABI shared/static library (`tinyto-ffi` + `include/tinyto.h`)
-│   └── wasm/               # Modular browser / WASI WebAssembly SDK (`tinyto-wasm`)
+│   ├── wasm/               # Modular browser / WASI WebAssembly SDK (`tinyto-wasm`)
+│   ├── python/             # Zero-dependency Python `ctypes` wrapper over `libtinyto_ffi`
+│   └── go/                 # Go `cgo` wrapper over `libtinyto_ffi`
+├── docs/                   # Latest engine architecture notes & benchmark reports
+│   ├── benchmarks/         # Verified HEVC speed ladder, Metal GPU, VideoToolbox, and multi-format reports
+│   └── engines/            # Pure-Rust engine architecture docs (HEVC, audio, images, archives)
 └── scripts/                # License audit and maintenance scripts
 ```
 

@@ -1,0 +1,9 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tinyto"
+version = "0.1.0"
+description = "Zero-dependency Python ctypes bindings for Tinyto modular compression library"
+requires-python = ">=3.9"

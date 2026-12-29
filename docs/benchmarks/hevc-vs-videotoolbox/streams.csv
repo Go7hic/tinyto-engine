@@ -1,0 +1,4 @@
+case,clip,frames,video_bytes,audio_bytes,overhead_bytes,file_bytes
+camera-01,forest,193,945050,7963,5466,958479
+camera-02,kitchen,362,2603947,4528,5666,2614141
+camera-03,street,250,3806623,0,4234,3810857

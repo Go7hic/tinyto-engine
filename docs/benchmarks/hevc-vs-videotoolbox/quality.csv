@@ -1,0 +1,4 @@
+case,clip,frames,passes,aborted_passes,qp,chroma_offset,idr_offset,ssimulacra2,vmaf_mean,vmaf_p05,vmaf_min,psnr_y,psnr_cb,psnr_cr,hevc_level,pcm_check,strict_decode,sha256
+camera-01,forest,193,1,0,25,0,-2,69.1720,91.5928,88.9426,88.2213,40.0580,45.4790,46.7231,123,exact,ok,bb94fd646c8434ddb0507507e662f956a251c606b3d86e620afe9fc92751b902
+camera-02,kitchen,362,1,0,25,0,-3,67.3550,95.2114,92.8319,91.3682,44.6382,48.1530,47.4740,123,exact,ok,7f65446b780d5052fe91e261d2b7e6ad293a41870ef7ca59b336c972c3245efe
+camera-03,street,250,1,0,26,0,-8,66.9410,94.0852,91.2508,90.6189,38.7939,46.5223,46.0609,123,n/a,ok,7afabfe1b58cc10f544a7109ba2b82e71d58b5ab2fef1339cd44fed5a1088976
