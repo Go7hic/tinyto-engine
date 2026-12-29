@@ -1,0 +1,13 @@
+format,image,reference,test,bd_rate_psnr_pct,bd_rate_ssim_pct
+webp,kodim01.png,cwebp,tinywebp,-5.88,7.08
+webp,kodim04.png,cwebp,tinywebp,-10.72,4.42
+webp,kodim05.png,cwebp,tinywebp,-8.12,10.71
+webp,kodim08.png,cwebp,tinywebp,-6.81,19.71
+jxl,kodim01.png,cjxl_e7,tinyjxl,,
+jxl,kodim04.png,cjxl_e7,tinyjxl,,
+jxl,kodim05.png,cjxl_e7,tinyjxl,,
+jxl,kodim08.png,cjxl_e7,tinyjxl,,
+heic,kodim01.png,apple_imageio,tinyheic,8.07,3.21
+heic,kodim04.png,apple_imageio,tinyheic,5.67,8.04
+heic,kodim05.png,apple_imageio,tinyheic,10.87,5.32
+heic,kodim08.png,apple_imageio,tinyheic,9.82,0.25

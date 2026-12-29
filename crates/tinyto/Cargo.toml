@@ -64,3 +64,7 @@ tinybrotli = { path = "../tinybrotli", optional = true }
 tinybzip2 = { path = "../tinybzip2", optional = true }
 tinyzstd = { path = "../tinyzstd", optional = true }
 tinylzma = { path = "../tinylzma", default-features = false, optional = true }
+
+[[example]]
+name = "bench_codec"
+required-features = ["all"]
