@@ -43,6 +43,6 @@ rewrite. An upstream change alone does not update Tinyto.
 
 ## License and attribution
 
-Contributions are submitted under the repository CLA (../CLA.md) and AGPL-3.0-only / Commercial dual license
+Contributions are submitted under the repository CLA (../../CLA.md) and AGPL-3.0-only / Commercial dual license
 1.0.0. Preserve existing [third-party notices](THIRD_PARTY_NOTICES.md) and identify
 any added external code or assets.

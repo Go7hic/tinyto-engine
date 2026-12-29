@@ -4612,7 +4612,7 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
         if side <= min_cu || below_split_cutoff && !expanded {
             return leaf(0);
         }
-        // Wave 1 (x265 --rskip 2 / Kvazaar early-skip): skip recursive CU splits on
+        // Wave 1 (recursive early-skip): skip recursive CU splits on
         // zero-residual (CBF == 0) or low-edge-density inter blocks.
         if !expanded
             && has_temporal
@@ -5623,7 +5623,7 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
                                     }
                                 }
                             } else if let Some(hex) = hex_me_policy() {
-                                // Wave 2 (x265 HEX/Diamond + HME early-stop): 6-point iterative
+                                // Wave 2 (hexagonal/diamond + hierarchical ME early-stop): 6-point iterative
                                 // hexagon around best predictor, wide fallback only on large SAD,
                                 // then 4-point small diamond at 1px / 1/2px / 1/4px.
                                 const HEX: [[i16; 2]; 6] = [[8, 0], [-8, 0], [4, 8], [-4, 8], [4, -8], [-4, -8]];

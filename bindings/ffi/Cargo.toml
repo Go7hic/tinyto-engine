@@ -35,4 +35,4 @@ sevenzip = ["tinyto/sevenzip"]
 parallel = ["tinyto/parallel"]
 
 [dependencies]
-tinyto = { path = "../tinyto", default-features = false }
+tinyto = { path = "../../crates/tinyto", default-features = false }

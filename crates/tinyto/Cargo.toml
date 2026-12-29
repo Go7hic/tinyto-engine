@@ -48,19 +48,19 @@ parallel = ["tinypng?/parallel", "tinyjxl?/parallel", "tinygif?/parallel"]
 
 [dependencies]
 tinygif = { path = "../tinygif", default-features = false, optional = true }
-tinypng = { path = "../crates/tinypng", default-features = false, optional = true }
-tinyjpeg = { path = "../crates/tinyjpeg", optional = true }
-tinywebp = { path = "../crates/tinywebp", optional = true }
-tinyavif = { path = "../crates/tinyavif", optional = true }
-tinyjxl = { path = "../crates/tinyjxl", default-features = false, optional = true }
-tinytiff = { path = "../crates/tinytiff", optional = true }
-tinybmp = { path = "../crates/tinybmp", optional = true }
-tinydng = { path = "../crates/tinydng", optional = true }
-tinyjbig2 = { path = "../crates/tinyjbig2", optional = true }
-tinyaudio = { path = "../crates/tinyaudio", optional = true }
-tinyheic = { path = "../crates/tinyheic", optional = true }
-tinyhevc = { path = "../crates/tinyhevc", optional = true }
-tinybrotli = { path = "../crates/tinybrotli", optional = true }
-tinybzip2 = { path = "../crates/tinybzip2", optional = true }
-tinyzstd = { path = "../crates/tinyzstd", optional = true }
-tinylzma = { path = "../crates/tinylzma", default-features = false, optional = true }
+tinypng = { path = "../tinypng", default-features = false, optional = true }
+tinyjpeg = { path = "../tinyjpeg", optional = true }
+tinywebp = { path = "../tinywebp", optional = true }
+tinyavif = { path = "../tinyavif", optional = true }
+tinyjxl = { path = "../tinyjxl", default-features = false, optional = true }
+tinytiff = { path = "../tinytiff", optional = true }
+tinybmp = { path = "../tinybmp", optional = true }
+tinydng = { path = "../tinydng", optional = true }
+tinyjbig2 = { path = "../tinyjbig2", optional = true }
+tinyaudio = { path = "../tinyaudio", optional = true }
+tinyheic = { path = "../tinyheic", optional = true }
+tinyhevc = { path = "../tinyhevc", optional = true }
+tinybrotli = { path = "../tinybrotli", optional = true }
+tinybzip2 = { path = "../tinybzip2", optional = true }
+tinyzstd = { path = "../tinyzstd", optional = true }
+tinylzma = { path = "../tinylzma", default-features = false, optional = true }

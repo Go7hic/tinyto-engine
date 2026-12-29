@@ -4,6 +4,38 @@ Modular, pure-Rust compression engines for images, animation, video, audio, docu
 
 Dual-licensed under **AGPL-3.0-only** and a **Commercial License** (see [LICENSE](./LICENSE) and [LICENSE-DUAL.md](./LICENSE-DUAL.md)).
 
+## Repository Layout
+
+```text
+tinyto-engine/
+├── crates/                 # All Rust engine crates (single-format codecs + unified SDK)
+│   ├── tinyto/             # Unified Rust SDK entry point (Cargo feature per format)
+│   ├── tinypng/            # PNG / APNG
+│   ├── tinyjpeg/           # JPEG
+│   ├── tinywebp/           # WebP
+│   ├── tinyavif/           # AVIF
+│   ├── tinyjxl/            # JPEG XL
+│   ├── tinytiff/           # TIFF
+│   ├── tinybmp/            # BMP
+│   ├── tinydng/            # DNG (RAW)
+│   ├── tinygif/            # GIF (plus standalone wasm/ and fuzz/)
+│   ├── tinymedia-hevc/     # Core native HEVC (H.265) encoder
+│   ├── tinyhevc/           # Video HEVC facade over tinymedia-hevc
+│   ├── tinyheic/           # Still HEIC facade over tinymedia-hevc
+│   ├── tinyaudio/          # Native FLAC + ALAC optimizer
+│   ├── tinyjbig2/          # ITU-T T.88 lossless JBIG2 encoder + decoder
+│   ├── tinybrotli/         # Brotli stream recompression
+│   ├── tinybzip2/          # Bzip2 stream recompression
+│   ├── tinyzstd/           # Zstd frame recompression
+│   ├── tinylzma/           # LZMA / XZ / 7z recompression
+│   ├── tinyimg-entropy/    # Shared image entropy coding primitives
+│   └── tinyimg/            # Image-only facade crate
+├── bindings/               # Cross-language bindings
+│   ├── ffi/                # C-ABI shared/static library (`tinyto-ffi` + `include/tinyto.h`)
+│   └── wasm/               # Modular browser / WASI WebAssembly SDK (`tinyto-wasm`)
+└── scripts/                # License audit and maintenance scripts
+```
+
 ## Engine Crates
 
 | Category | Crates | Highlights |

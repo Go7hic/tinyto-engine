@@ -71,4 +71,4 @@ cargo run --release --example exact_report
 
 Copyright (c) 2026 Go7hic and tinygif contributors.
 
-项目采用 **AGPL-3.0-only + 商业双授权**。完整条款见根目录 [LICENSE](../LICENSE) 与 [LICENSE-DUAL.md](../LICENSE-DUAL.md)。第三方评测组件保留各自原始声明，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+项目采用 **AGPL-3.0-only + 商业双授权**。完整条款见根目录 [LICENSE](../../LICENSE) 与 [LICENSE-DUAL.md](../../LICENSE-DUAL.md)。第三方评测组件保留各自原始声明，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -7,4 +7,4 @@ license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
-tinymedia-hevc = { path = "../../tinymedia/hevc" }
+tinymedia-hevc = { path = "../tinymedia-hevc" }

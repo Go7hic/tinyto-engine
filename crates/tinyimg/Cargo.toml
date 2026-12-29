@@ -21,12 +21,12 @@ jxl-native = ["dep:tinyjxl", "tinydng?/jxl"]
 webp-native = ["dep:tinywebp"]
 
 [dependencies]
-tinyimg-entropy = { path = "../crates/tinyimg-entropy" }
-tinypng = { path = "../crates/tinypng", default-features = false, optional = true }
-tinyjpeg = { path = "../crates/tinyjpeg", optional = true }
-tinybmp = { path = "../crates/tinybmp", optional = true }
-tinytiff = { path = "../crates/tinytiff", optional = true }
-tinydng = { path = "../crates/tinydng", default-features = false, optional = true }
-tinyavif = { path = "../crates/tinyavif", optional = true }
-tinyjxl = { path = "../crates/tinyjxl", default-features = false, optional = true }
-tinywebp = { path = "../crates/tinywebp", optional = true }
+tinyimg-entropy = { path = "../tinyimg-entropy" }
+tinypng = { path = "../tinypng", default-features = false, optional = true }
+tinyjpeg = { path = "../tinyjpeg", optional = true }
+tinybmp = { path = "../tinybmp", optional = true }
+tinytiff = { path = "../tinytiff", optional = true }
+tinydng = { path = "../tinydng", default-features = false, optional = true }
+tinyavif = { path = "../tinyavif", optional = true }
+tinyjxl = { path = "../tinyjxl", default-features = false, optional = true }
+tinywebp = { path = "../tinywebp", optional = true }

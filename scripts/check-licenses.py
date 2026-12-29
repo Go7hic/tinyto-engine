@@ -127,7 +127,7 @@ def main() -> int:
     all_violations: list[tuple[str, str, str]] = []
     manifests = [
         (ROOT / "Cargo.toml", ["--all-features"]),
-        (ROOT / "tinyto-wasm" / "Cargo.toml", []),
+        (ROOT / "bindings" / "wasm" / "Cargo.toml", []),
     ]
     for manifest, extra in manifests:
         if not manifest.exists():

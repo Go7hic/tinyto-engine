@@ -1,6 +1,8 @@
 [workspace]
 members = [
+  "crates/tinyto",
   "crates/tinyimg-entropy",
+  "crates/tinyimg",
   "crates/tinypng",
   "crates/tinyjpeg",
   "crates/tinywebp",
@@ -9,24 +11,22 @@ members = [
   "crates/tinytiff",
   "crates/tinydng",
   "crates/tinybmp",
+  "crates/tinygif",
+  "crates/tinymedia-hevc",
   "crates/tinyheic",
   "crates/tinyhevc",
+  "crates/tinyaudio",
+  "crates/tinyjbig2",
   "crates/tinybrotli",
   "crates/tinybzip2",
   "crates/tinyzstd",
   "crates/tinylzma",
-  "crates/tinyjbig2",
-  "crates/tinyaudio",
-  "tinygif",
-  "tinyimg",
-  "tinymedia/hevc",
-  "tinyto",
-  "tinyto-ffi",
+  "bindings/ffi",
 ]
 exclude = [
-  "tinygif/wasm",
-  "tinygif/fuzz",
-  "tinyto-wasm",
+  "crates/tinygif/wasm",
+  "crates/tinygif/fuzz",
+  "bindings/wasm",
 ]
 resolver = "2"
 

@@ -128,7 +128,7 @@ the [audit follow-up](docs/audit-followup.md),
 Copyright (c) 2026 Go7hic and tinygif contributors.
 
 tinygif is dual-licensed under **AGPL-3.0-only** and a **Commercial License**.
-See the repository root [LICENSE](../LICENSE) and [LICENSE-DUAL.md](../LICENSE-DUAL.md).
+See the repository root [LICENSE](../../LICENSE) and [LICENSE-DUAL.md](../../LICENSE-DUAL.md).
 See [LICENSE](LICENSE) for the full terms.
 Third-party metric components retain the notices in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

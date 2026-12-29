@@ -13,7 +13,7 @@ browser latency; see the [experiment record](../docs/compensated-search-20261110
 
 ## License
 
-The SDK is dual-licensed under **AGPL-3.0-only** and a **Commercial License** (see `../../LICENSE-DUAL.md`). The built package
+The SDK is dual-licensed under **AGPL-3.0-only** and a **Commercial License** (see `../../../LICENSE-DUAL.md`). The built package
 includes `LICENSE` and `THIRD_PARTY_NOTICES.md`.
 
 ## Build

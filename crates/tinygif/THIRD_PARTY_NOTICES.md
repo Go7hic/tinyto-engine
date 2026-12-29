@@ -2,7 +2,7 @@
 
 The optional image ruler preserves the following notices for its metric arithmetic.
 These third-party components retain their original licenses. The tinygif project
-is dual-licensed under AGPL-3.0-only and a Commercial License. See ../LICENSE and ../LICENSE-DUAL.md.
+is dual-licensed under AGPL-3.0-only and a Commercial License. See ../../LICENSE and ../../LICENSE-DUAL.md.
 
 ## SSIMULACRA2 metric arithmetic
 

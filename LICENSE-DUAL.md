@@ -1,6 +1,6 @@
 # tinyto-engine Dual Licensing
 
-All crates in `tinyto-engine` (`crates/*`, `tinygif`, `tinyimg`, `tinymedia/hevc`, `tinyto`, `tinyto-ffi`, `tinyto-wasm`) are dual-licensed under **AGPL-3.0-only** and a **Commercial License**.
+All crates in `tinyto-engine` (`crates/*` and `bindings/*`) are dual-licensed under **AGPL-3.0-only** and a **Commercial License**.
 
 ## 1. Open Source License: GNU AGPL v3.0 (`AGPL-3.0-only`)
 

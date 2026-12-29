@@ -22,5 +22,5 @@ recorded below.
   and complete palettes; it is not a photographic asset.
 
 The files contain no photographic or system wallpaper assets. They are distributed
-under the repository's [AGPL-3.0-only / Commercial dual license](../../../LICENSE-DUAL.md).
+under the repository's [AGPL-3.0-only / Commercial dual license](../../../../LICENSE-DUAL.md).
 `sha256.tsv` records the bundled bytes.

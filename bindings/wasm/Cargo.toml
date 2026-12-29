@@ -27,7 +27,7 @@ xz = ["tinyto/xz"]
 sevenzip = ["tinyto/sevenzip"]
 
 [dependencies]
-tinyto = { path = "../tinyto", default-features = false }
+tinyto = { path = "../../crates/tinyto", default-features = false }
 wasm-bindgen = "0.2.100"
 
 [workspace]

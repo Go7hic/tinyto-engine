@@ -1,10 +1,11 @@
 /target/
-/tinygif/target/
-/tinygif/wasm/target/
-/tinygif/wasm/pkg/
-/tinygif/fuzz/target/
-/tinyto-wasm/target/
-/tinyto-wasm/pkg/
+/crates/tinygif/target/
+/crates/tinygif/wasm/target/
+/crates/tinygif/wasm/pkg/
+/crates/tinygif/fuzz/target/
+/crates/tinygif/fuzz/corpus/
+/bindings/wasm/target/
+/bindings/wasm/pkg/
 .DS_Store
 *.pyc
 __pycache__/
