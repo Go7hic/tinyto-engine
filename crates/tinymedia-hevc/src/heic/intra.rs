@@ -32,7 +32,16 @@ pub(super) struct References {
 }
 
 impl References {
-    pub fn new(side: usize, depth: u8, mut get: impl FnMut(isize, isize) -> Option<i32>) -> Self {
+    pub fn new(side: usize, depth: u8, get: impl FnMut(isize, isize) -> Option<i32>) -> Self {
+        Self::new_with_smoothing(side, depth, strong_intra_smoothing(), get)
+    }
+
+    pub fn new_with_smoothing(
+        side: usize,
+        depth: u8,
+        strong_smooth: bool,
+        mut get: impl FnMut(isize, isize) -> Option<i32>,
+    ) -> Self {
         let end = side * 2;
         let mut left = [0; 65];
         let mut top = [0; 65];
@@ -73,7 +82,7 @@ impl References {
             / (2 * side as i32);
         let mut smoothed_left = left;
         let mut smoothed_top = top;
-        if let Some([l, t]) = (side == 32 && strong_intra_smoothing())
+        if let Some([l, t]) = (side == 32 && strong_smooth)
             .then(|| linear_edges(&left, &top, depth))
             .flatten()
         {

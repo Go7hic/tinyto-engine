@@ -784,6 +784,7 @@ trait TransformedCoeff: Copy {
         scaling: ScalingList,
         scan: Scan,
         depth: u8,
+        still_live: Option<super::residual::LiveTrellis>,
     ) -> Option<[[i32; N]; N]>;
 }
 
@@ -857,8 +858,11 @@ impl TransformedCoeff for i64 {
         scaling: ScalingList,
         scan: Scan,
         depth: u8,
+        still_live: Option<super::residual::LiveTrellis>,
     ) -> Option<[[i32; N]; N]> {
-        if let Some(policy) = super::residual::LiveTrellis::setting().filter(|_| depth == 8) {
+        if let Some(policy) = still_live.filter(|_| depth == 8) {
+            search.live_trellis(transformed, baseline, step, scaling, scan, policy)
+        } else if let Some(policy) = super::residual::LiveTrellis::setting().filter(|_| depth == 8) {
             search.live_trellis(transformed, baseline, step, scaling, scan, policy)
         } else if crate::preset::hot_tuning().joint_rdoq() {
             search.fit_groups_and_tail(transformed, baseline, step, scaling, scan)
@@ -941,10 +945,11 @@ impl TransformedCoeff for i32 {
         scaling: ScalingList,
         scan: Scan,
         depth: u8,
+        still_live: Option<super::residual::LiveTrellis>,
     ) -> Option<[[i32; N]; N]> {
         let wide: [[i64; N]; N] = transformed.map(|row| row.map(i64::from));
         <i64 as TransformedCoeff>::run_group_search(
-            &wide, search, baseline, step, scaling, scan, depth,
+            &wide, search, baseline, step, scaling, scan, depth, still_live,
         )
     }
 }
@@ -1315,7 +1320,7 @@ pub(super) fn quantize_variants<const N: usize>(
     quantize_variants_into(
         residual, scale, options, kind, depth, rdoq, scan, ac, group,
         staged, targeted, scaling, suffix_strength, suffix_rate, shrink_rate,
-        group_refinement, low_frequency, group_search, baseline, prepared, temporal_ac_bias,
+        group_refinement, low_frequency, group_search, None, baseline, prepared, temporal_ac_bias,
         &mut slots,
     );
     std::array::from_fn(|i| slots[i].to_box())
@@ -1340,6 +1345,7 @@ pub(super) fn quantize_variants_into<const N: usize>(
     group_refinement: Option<(GroupRefinement, i64)>,
     low_frequency: usize,
     group_search: Option<&super::residual::ResidualGroupSearch>,
+    still_trellis: Option<(super::residual::LiveTrellis, bool)>,
     baseline: &mut [[i32; N]; N],
     prepared: Option<&[[i64; N]; N]>,
     temporal_ac_bias: Option<u16>,
@@ -1377,13 +1383,13 @@ pub(super) fn quantize_variants_into<const N: usize>(
         quantize_variants_i64_prepared_into(
             coefficients, scale, options, kind, depth, rdoq, scan, ac, group,
             staged, targeted, scaling, suffix_strength, suffix_rate, shrink_rate,
-            group_refinement, low_frequency, group_search, baseline, temporal_ac_bias, out,
+            group_refinement, low_frequency, group_search, still_trellis, baseline, temporal_ac_bias, out,
         );
     } else {
         quantize_variants_i64_unprepared_into(
             residual, scale, options, kind, depth, rdoq, scan, ac, group,
             staged, targeted, scaling, suffix_strength, suffix_rate, shrink_rate,
-            group_refinement, low_frequency, group_search, baseline, temporal_ac_bias, out,
+            group_refinement, low_frequency, group_search, still_trellis, baseline, temporal_ac_bias, out,
         );
     }
 }
@@ -1439,7 +1445,7 @@ fn quantize_variants_i32_into<const N: usize>(
     quantize_variants_with_into::<i32, N>(
         transformed, scale, options, kind, 8, rdoq, scan, ac, group,
         staged, targeted, scaling, suffix_strength, suffix_rate, shrink_rate,
-        group_refinement, low_frequency, None, baseline, temporal_ac_bias, out,
+        group_refinement, low_frequency, None, None, baseline, temporal_ac_bias, out,
     );
 }
 
@@ -1463,6 +1469,7 @@ fn quantize_variants_i64_prepared_into<const N: usize>(
     group_refinement: Option<(GroupRefinement, i64)>,
     low_frequency: usize,
     group_search: Option<&super::residual::ResidualGroupSearch>,
+    still_trellis: Option<(super::residual::LiveTrellis, bool)>,
     baseline: &mut [[i32; N]; N],
     temporal_ac_bias: Option<u16>,
     out: &mut [VariantSlot<N>; 8],
@@ -1470,7 +1477,7 @@ fn quantize_variants_i64_prepared_into<const N: usize>(
     quantize_variants_with_into::<i64, N>(
         transformed, scale, options, kind, depth, rdoq, scan, ac, group,
         staged, targeted, scaling, suffix_strength, suffix_rate, shrink_rate,
-        group_refinement, low_frequency, group_search, baseline, temporal_ac_bias, out,
+        group_refinement, low_frequency, group_search, still_trellis, baseline, temporal_ac_bias, out,
     );
 }
 
@@ -1494,6 +1501,7 @@ fn quantize_variants_i64_unprepared_into<const N: usize>(
     group_refinement: Option<(GroupRefinement, i64)>,
     low_frequency: usize,
     group_search: Option<&super::residual::ResidualGroupSearch>,
+    still_trellis: Option<(super::residual::LiveTrellis, bool)>,
     baseline: &mut [[i32; N]; N],
     temporal_ac_bias: Option<u16>,
     out: &mut [VariantSlot<N>; 8],
@@ -1522,7 +1530,7 @@ fn quantize_variants_i64_unprepared_into<const N: usize>(
     quantize_variants_i64_prepared_into(
         transformed, scale, options, kind, depth, rdoq, scan, ac, group,
         staged, targeted, scaling, suffix_strength, suffix_rate, shrink_rate,
-        group_refinement, low_frequency, group_search, baseline, temporal_ac_bias, out,
+        group_refinement, low_frequency, group_search, still_trellis, baseline, temporal_ac_bias, out,
     );
 }
 
@@ -1553,7 +1561,7 @@ fn quantize_variants_with<T: TransformedCoeff, const N: usize>(
     quantize_variants_with_into::<T, N>(
         transformed, scale, options, kind, depth, rdoq, scan, ac, group,
         staged, targeted, scaling, suffix_strength, suffix_rate, shrink_rate,
-        group_refinement, low_frequency, group_search, baseline, temporal_ac_bias, &mut slots,
+        group_refinement, low_frequency, group_search, None, baseline, temporal_ac_bias, &mut slots,
     );
     std::array::from_fn(|i| slots[i].to_box())
 }
@@ -1578,6 +1586,7 @@ fn quantize_variants_with_into<T: TransformedCoeff, const N: usize>(
     group_refinement: Option<(GroupRefinement, i64)>,
     low_frequency: usize,
     group_search: Option<&super::residual::ResidualGroupSearch>,
+    still_trellis: Option<(super::residual::LiveTrellis, bool)>,
     baseline: &mut [[i32; N]; N],
     temporal_ac_bias: Option<u16>,
     out: &mut [VariantSlot<N>; 8],
@@ -2076,9 +2085,16 @@ fn quantize_variants_with_into<T: TransformedCoeff, const N: usize>(
         b.set(refined);
         b_dirty = None;
     }
-    if let Some(refined) = group_search.filter(|_| kind == Kind::Dct && scan == Scan::Diagonal)
+    let allow_group_search = match still_trellis {
+        Some((_, true)) => kind != Kind::Skip,
+        _ => kind == Kind::Dct && scan == Scan::Diagonal,
+    };
+    if let Some(refined) = group_search.filter(|_| allow_group_search)
         .and_then(|search| {
-            T::run_group_search(transformed, search, baseline, step, scaling, scan, depth)
+            T::run_group_search(
+                transformed, search, baseline, step, scaling, scan, depth,
+                still_trellis.map(|(policy, _)| policy),
+            )
         })
     {
         b.set(refined);

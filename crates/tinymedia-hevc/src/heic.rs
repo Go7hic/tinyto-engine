@@ -486,15 +486,30 @@ fn still_color_options() -> AdaptiveOptions {
     options.rdoq = true;
     options.adaptive_qp = true;
     options.transform_skip = true;
-    // Enable HEVC normative perceptual intra scaling lists (zero extra SPS bytes),
-    // 4-mode intra RDO, full depth-2 RQT transform search (32->16->8->4), 4x4 PART_NxN
-    // intra sub-partitioning on 8x8 CUs, and post-deblock 3-plane (Y+Cb+Cr) SAO.
-    options.set_still_scaling(100, 100);
+    // Flat quantization matrices + intra Lagrangian lambda (~0.08 * QStep^2),
+    // single-slice continuous CABAC, live CABAC residual bit counting, live trellis RDOQ across
+    // all scan orders & 4x4 DST/DCT, 2-phase SATD + 6-mode MPM-guaranteed intra RDO with 4-mode
+    // 4x4 PART_NxN, full 5-mode exact RDO chroma intra search, depth-2 RQT, strong intra smoothing,
+    // 8x8-variance spatial AQ, deblocking (-1,-1), chroma QP offsets (-3,-3), and fast 3-plane SAO.
+    options.picture.chroma_qp_offsets = [-3, -3];
     options.still_intra_depth = 2;
-    options.still_intra_modes = 4;
+    options.still_intra_modes = 6;
     options.still_key_transform = true;
     options.still_refine_intra = true;
     options.still_full_sao = true;
+    options.still_rd_permille = 40;
+    options.still_sao_rates = [100, 100, 100];
+    options.still_single_slice = true;
+    options.still_exact_rate = true;
+    options.still_trellis_strength = 75;
+    options.still_trellis_all_scans = true;
+    options.still_chroma_rdo = true;
+    options.still_strong_smooth = true;
+    options.still_deblock_offsets = [-1, -1];
+    options.still_full_satd = true;
+    options.still_aq_mode = 1;
+    options.still_aq_strength = 7;
+    options.still_aq_range = 3;
     options
 }
 
@@ -505,6 +520,11 @@ fn still_alpha_options() -> AdaptiveOptions {
     options.rdoq = true;
     options.adaptive_qp = true;
     options.transform_skip = true;
+    options.still_rd_permille = 40;
+    options.still_single_slice = true;
+    options.still_exact_rate = true;
+    options.still_trellis_strength = 75;
+    options.still_trellis_all_scans = true;
     options
 }
 

@@ -32,6 +32,10 @@ impl LiveTrellis {
         Self { width: 2, tails: 2, sparse_limit: 6, allow_empty: false, error_budget: None }
     }
 
+    pub(super) fn still() -> Self {
+        Self { width: 3, tails: 2, sparse_limit: 8, allow_empty: true, error_budget: None }
+    }
+
     pub fn setting() -> Option<Self> {
         crate::scoped_once!(Option<LiveTrellis>, || {
             let raw = crate::preset::tuning_var("R233_TRELLIS").ok()?;

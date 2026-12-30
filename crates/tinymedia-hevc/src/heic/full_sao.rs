@@ -5,6 +5,7 @@ struct FullSaoPolicy {
     rates: [i64; 3],
     modes: [u8; 2],
     trace: bool,
+    fast_kernel: bool,
     luma_reference: Option<([i64; 3], [u8; 2])>,
 }
 
@@ -97,6 +98,7 @@ impl FullSaoPolicy {
                 rates: [luma_rate, chroma_rate, chroma_rate],
                 modes,
                 trace: crate::preset::tuning_var_os("R251_SAO_TRACE").is_some(),
+                fast_kernel: false,
                 luma_reference: None,
             })
         })
@@ -144,7 +146,7 @@ impl FullSaoPolicy {
         let (rates, modes) = ANCHORS.get_or_init(|| read_sao_picture_settings("R327_ANCHOR_SAO"))
             .as_ref()?[usize::from(poc)]?;
         Some(Self { roles: role, scoped: true, rates, modes, trace: crate::preset::tuning_var_os("R251_SAO_TRACE").is_some(),
-                    luma_reference: None })
+                    fast_kernel: false, luma_reference: None })
     }
 }
 
@@ -1005,9 +1007,9 @@ impl WideSaoPicture {
         });
         let mut mode_counts = [[0usize; 3]; 3];
         let mut merges = 0;
-        let kernel = full_sao_kernel();
-        let vector = vector_sao_statistics();
-        let factored = factored_sao_search();
+        let kernel = if policy.fast_kernel { 3 } else { full_sao_kernel() };
+        let vector = if policy.fast_kernel { cfg!(target_arch = "aarch64") } else { vector_sao_statistics() };
+        let factored = if policy.fast_kernel { cfg!(r290_sao_search) } else { factored_sao_search() };
         #[cfg(r324_sao_detail)]
         let detail_weight = sao_detail_weight(poc, policy.modes[0]);
         let mut substreams = Vec::with_capacity(rows);
@@ -1126,9 +1128,9 @@ impl WideSaoPicture {
         });
         let mut mode_counts = [[0usize; 3]; 3];
         let mut merges = 0;
-        let kernel = full_sao_kernel();
-        let vector = vector_sao_statistics();
-        let factored = factored_sao_search();
+        let kernel = if policy.fast_kernel { 3 } else { full_sao_kernel() };
+        let vector = if policy.fast_kernel { cfg!(target_arch = "aarch64") } else { vector_sao_statistics() };
+        let factored = if policy.fast_kernel { cfg!(r290_sao_search) } else { factored_sao_search() };
         #[cfg(r324_sao_detail)]
         let detail_weight = sao_detail_weight(poc, policy.modes[0]);
         for &(xy @ [x, y], ref decisions) in &self.roots {
