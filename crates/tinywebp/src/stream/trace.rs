@@ -9,9 +9,10 @@ const LENGTH_BITS: u32 = 12;
 const MAX_LENGTH: usize = (1 << LENGTH_BITS) - 1;
 // Plane codes add 120 to a distance and must fit the 20-bit step field.
 const WINDOW: usize = (1 << 20) - 121;
-const PROBES: usize = 86;
-const CACHE_CANDIDATES: usize = 3;
-const MAX_CACHE_BITS: u8 = 10;
+const CLOSE_WINDOW: usize = 4096;
+const PROBES: usize = 256;
+const CACHE_CANDIDATES: usize = 4;
+const MAX_CACHE_BITS: u8 = 11;
 const GOOD_LENGTH: usize = 256;
 const SCALE: f64 = 16.0;
 const STEP_BITS: u32 = 20;
@@ -35,12 +36,13 @@ fn match_length(pixels: &[u32], earlier: usize, position: usize, limit: usize) -
     )
 }
 
-/// The longest earlier match at each position, packed as `distance << 12 | length`.
-fn longest_matches(pixels: &[u32], width: usize) -> Vec<u32> {
+/// Returns `(longest_overall, longest_close)` packed as `distance << 12 | length`.
+fn longest_matches(pixels: &[u32], width: usize) -> (Vec<u32>, Vec<u32>) {
     let size = pixels.len();
     let mut matches = vec![0u32; size];
+    let mut close_matches = vec![0u32; size];
     if size < 3 {
-        return matches;
+        return (matches, close_matches);
     }
     let mut chain = vec![ABSENT; size];
     let mut heads = vec![ABSENT; 1 << HASH_BITS];
@@ -86,10 +88,14 @@ fn longest_matches(pixels: &[u32], width: usize) -> Vec<u32> {
         let min_position = base.saturating_sub(WINDOW);
         let mut probes = PROBES;
         let (mut best_length, mut best_distance) = (0, 0);
+        let (mut close_length, mut close_distance) = (0, 0);
         if base >= width {
             let length = match_length(pixels, base - width, base, limit);
             if length > best_length {
                 (best_length, best_distance) = (length, width);
+            }
+            if width <= CLOSE_WINDOW && length > close_length {
+                (close_length, close_distance) = (length, width);
             }
             probes -= 1;
         }
@@ -97,8 +103,11 @@ fn longest_matches(pixels: &[u32], width: usize) -> Vec<u32> {
         if length > best_length {
             (best_length, best_distance) = (length, 1);
         }
+        if length > close_length {
+            (close_length, close_distance) = (length, 1);
+        }
         probes -= 1;
-        let mut prior = if best_length == MAX_LENGTH {
+        let mut prior = if best_length == MAX_LENGTH && best_distance <= CLOSE_WINDOW {
             ABSENT
         } else {
             chain[base]
@@ -112,17 +121,31 @@ fn longest_matches(pixels: &[u32], width: usize) -> Vec<u32> {
             }
             let start = prior as usize;
             prior = chain[start];
-            if pixels[start + best_length] != best_pixel || pixels[start] != base_pixel {
+            let distance = base - start;
+            let is_close = distance <= CLOSE_WINDOW;
+            if pixels[start] != base_pixel {
+                continue;
+            }
+            if !is_close && pixels[start + best_length] != best_pixel {
+                continue;
+            }
+            if is_close
+                && pixels[start + best_length] != best_pixel
+                && pixels[start + close_length] != pixels[base + close_length]
+            {
                 continue;
             }
             let length = 1 + super::match_len(
                 &pixels[start + 1..start + limit],
                 &pixels[base + 1..base + limit],
             );
+            if is_close && length > close_length {
+                (close_length, close_distance) = (length, distance);
+            }
             if length > best_length {
-                (best_length, best_distance) = (length, base - start);
+                (best_length, best_distance) = (length, distance);
                 best_pixel = pixels[base + best_length];
-                if best_length >= good {
+                if best_length >= good && close_length >= good {
                     break;
                 }
             }
@@ -132,6 +155,10 @@ fn longest_matches(pixels: &[u32], width: usize) -> Vec<u32> {
         let mut max_base = base;
         loop {
             matches[base] = ((best_distance as u32) << LENGTH_BITS) | best_length as u32;
+            if close_length > 0 && close_distance != best_distance {
+                close_matches[base] =
+                    ((close_distance as u32) << LENGTH_BITS) | close_length as u32;
+            }
             base -= 1;
             if best_distance == 0 || base == 0 {
                 break;
@@ -146,12 +173,23 @@ fn longest_matches(pixels: &[u32], width: usize) -> Vec<u32> {
                 best_length += 1;
                 max_base = base;
             }
+            if close_distance != 0
+                && base >= close_distance
+                && pixels[base - close_distance] == pixels[base]
+            {
+                if close_length < MAX_LENGTH {
+                    close_length += 1;
+                }
+            } else {
+                close_length = 0;
+                close_distance = 0;
+            }
         }
     }
-    matches
+    (matches, close_matches)
 }
 
-fn bit_costs(counts: &[u32]) -> Vec<u32> {
+fn bit_costs(counts: &[u32], tree: Option<&super::Tree>) -> Vec<u32> {
     let nonzero = counts.iter().filter(|&&count| count != 0).count();
     if nonzero <= 1 {
         return vec![0; counts.len()];
@@ -163,7 +201,22 @@ fn bit_costs(counts: &[u32]) -> Vec<u32> {
         .log2();
     counts
         .iter()
-        .map(|&count| ((total - f64::from(count.max(1)).log2()) * SCALE).round() as u32)
+        .enumerate()
+        .map(|(sym, &count)| {
+            let shannon = (total - f64::from(count.max(1)).log2()) * SCALE;
+            if let Some(tree) = tree {
+                let huff = tree.huffman.lengths.get(sym).copied().unwrap_or(0);
+                if huff != 0 {
+                    let h = if tree.symbols <= 1 {
+                        0.0
+                    } else {
+                        f64::from(huff) * SCALE
+                    };
+                    return ((shannon + h) * 0.5).round() as u32;
+                }
+            }
+            shannon.round() as u32
+        })
         .collect()
 }
 
@@ -178,8 +231,8 @@ struct Prices {
 }
 
 impl Prices {
-    fn new(counts: &[Vec<u32>; 5]) -> Self {
-        let green = bit_costs(&counts[0]);
+    fn new(counts: &[Vec<u32>; 5], trees: Option<&[super::Tree; 5]>) -> Self {
+        let green = bit_costs(&counts[0], trees.map(|t| &t[0]));
         let length = (0..=MAX_LENGTH)
             .map(|length| {
                 let (symbol, extra, _) = prefix(length.max(1) as u32);
@@ -187,10 +240,18 @@ impl Prices {
             })
             .collect();
         let green_lit: [u32; 256] = green[..256].try_into().unwrap();
-        let red: [u32; 256] = bit_costs(&counts[1]).try_into().unwrap();
-        let blue: [u32; 256] = bit_costs(&counts[2]).try_into().unwrap();
-        let alpha: [u32; 256] = bit_costs(&counts[3]).try_into().unwrap();
-        let distance: [u32; 40] = bit_costs(&counts[4]).try_into().unwrap();
+        let red: [u32; 256] = bit_costs(&counts[1], trees.map(|t| &t[1]))
+            .try_into()
+            .unwrap();
+        let blue: [u32; 256] = bit_costs(&counts[2], trees.map(|t| &t[2]))
+            .try_into()
+            .unwrap();
+        let alpha: [u32; 256] = bit_costs(&counts[3], trees.map(|t| &t[3]))
+            .try_into()
+            .unwrap();
+        let distance: [u32; 40] = bit_costs(&counts[4], trees.map(|t| &t[4]))
+            .try_into()
+            .unwrap();
         Self {
             green_lit,
             red,
@@ -233,13 +294,24 @@ fn trace(
     pixels: &[u32],
     width: usize,
     matches: &[u32],
+    close_matches: &[u32],
     near_count: usize,
     stream: &ImageStream,
     counts: &Frequencies,
+    use_huff_blend: bool,
 ) -> (Vec<Token>, Option<ColorCache>) {
     let size = pixels.len();
     let plane = plane_codes(width);
-    let price_table: Vec<_> = counts.iter().map(Prices::new).collect();
+    let price_table: Vec<_> = counts
+        .iter()
+        .enumerate()
+        .map(|(g, c)| {
+            let trees = use_huff_blend
+                .then(|| stream.candidate.trees.get(g))
+                .flatten();
+            Prices::new(c, trees)
+        })
+        .collect();
     let cache_bits = stream.cache.as_ref().map_or(0, |cache| cache.bits);
     let mut slots = vec![0u32; 1 << cache_bits];
     let group_map = stream.groups.as_ref().map(|groups| {
@@ -261,7 +333,7 @@ fn trace(
     // Each fixed distance keeps the end of its current match, so the length
     // at later positions needs no new comparison.
     let mut ends = vec![0usize; distances.len()];
-    let mut pushed = vec![(0usize, 0usize); distances.len() + 1];
+    let mut pushed = vec![(0usize, 0usize); distances.len() + 2];
     let codes: Vec<u32> = distances
         .iter()
         .map(|&distance| distance_code(&plane, distance))
@@ -326,9 +398,7 @@ fn trace(
                 active = true;
                 continue;
             }
-            // Beyond the two cheapest distances, a nearby copy rarely helps
-            // where the hash chain found no match.
-            if distance > i || (track >= 2 && chain_length < 2) || pixels[i - distance] != pixel {
+            if distance > i || pixels[i - distance] != pixel {
                 continue;
             }
             ends[track] = i
@@ -381,13 +451,32 @@ fn trace(
         } else {
             (0, u32::MAX)
         };
+        let close = close_matches[i];
+        let close_distance = (close >> LENGTH_BITS) as usize;
+        let close_length = (close as usize) & MAX_LENGTH;
+        let (close_code, close_cost) = if close_length > 0 && close_distance != 0 {
+            let code = distance_code(&plane, close_distance);
+            (code, prices.distance(code))
+        } else {
+            (0, u32::MAX)
+        };
         let mut chain_pending = chain_cost != u32::MAX;
+        let mut close_pending = close_cost != u32::MAX;
         if active {
             // Visit distances from cheapest to most expensive.
             for &(cost, track) in &near_order[group] {
+                if close_pending && close_cost <= cost && (!chain_pending || close_cost <= chain_cost)
+                {
+                    visit(1, close_distance, close_code, close_cost, close_length);
+                    close_pending = false;
+                }
                 if chain_pending && chain_cost <= cost {
                     visit(0, chain_distance, chain_code, chain_cost, chain_length);
                     chain_pending = false;
+                }
+                if close_pending && close_cost <= cost {
+                    visit(1, close_distance, close_code, close_cost, close_length);
+                    close_pending = false;
                 }
                 let end = ends[track];
                 if i >= end {
@@ -398,11 +487,18 @@ fn trace(
                 if distance == chain_distance && chain_length >= length {
                     continue;
                 }
-                visit(track + 1, distance, codes[track], cost, length);
+                visit(track + 2, distance, codes[track], cost, length);
             }
+        }
+        if close_pending && (!chain_pending || close_cost <= chain_cost) {
+            visit(1, close_distance, close_code, close_cost, close_length);
+            close_pending = false;
         }
         if chain_pending {
             visit(0, chain_distance, chain_code, chain_cost, chain_length);
+        }
+        if close_pending {
+            visit(1, close_distance, close_code, close_cost, close_length);
         }
     }
     let mut tokens = Vec::new();
@@ -723,7 +819,7 @@ pub(super) fn refine(
     initial: ImageStream,
     near_count: usize,
 ) -> ImageStream {
-    let matches = longest_matches(pixels, width);
+    let (matches, close_matches) = longest_matches(pixels, width);
     let height = pixels.len() / width;
     let (mut counts, _) = frequencies_with_cache(
         &initial.tokens,
@@ -732,18 +828,28 @@ pub(super) fn refine(
     );
     let mut best = initial;
     let mut last = None::<ImageStream>;
-    // The second pass prices symbols with the frequencies of the first.
-    for round in 0..2 {
+    // Iterative full-cost DP rounds: price symbols from previous pass, regroup,
+    // optimize color cache, and blend exact Huffman lengths on the final round.
+    for round in 0..3 {
         let source = last.as_ref().unwrap_or(&best);
-        let (tokens, cache) = trace(pixels, width, &matches, near_count, source, &counts);
+        let (tokens, cache) = trace(
+            pixels,
+            width,
+            &matches,
+            &close_matches,
+            near_count,
+            source,
+            &counts,
+            round >= 2,
+        );
         let (stream, _, _) = rebuild(header.clone(), width, source, tokens, cache);
-        // The first pass clusters from scratch. The second refines that map
-        // and, for small images where it is cheap, also starts over.
+        // The first pass clusters from scratch. Later passes refine that map
+        // and, for smaller images, also try a cold start.
         let stream = if round == 0 {
             super::cluster::regroup(&header, width, height, stream, false)
         } else {
             let stream = super::cluster::regroup(&header, width, height, stream, true);
-            if pixels.len() <= super::cluster::SMALL_PIXELS {
+            if round == 1 && pixels.len() <= super::cluster::SMALL_PIXELS {
                 super::cluster::regroup(&header, width, height, stream, false)
             } else {
                 stream

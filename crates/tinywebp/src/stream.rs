@@ -1195,11 +1195,11 @@ pub(super) fn refine_final(
         kind,
         ImageKind::PhotoResiduals | ImageKind::SmoothResiduals | ImageKind::SmoothRunResiduals
     ) {
-        2
+        16
     } else if pixels.len() <= 160 * 1024 {
-        24
+        32
     } else {
-        8
+        24
     };
     trace::refine(header, pixels, width, stream, near_count)
 }

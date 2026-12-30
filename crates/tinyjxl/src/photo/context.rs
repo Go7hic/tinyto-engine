@@ -1,6 +1,7 @@
 //! Train Modular contexts from small raster patches.
 use super::*;
 
+mod deep;
 mod palette;
 mod separable;
 #[cfg(test)]
@@ -150,14 +151,6 @@ impl TreeLimits {
     };
     const WIDE: Self = Self {
         depth: 12,
-        balance_by_cost: true,
-        ..Self::DEFAULT
-    };
-    const RGB: Self = Self {
-        depth: 12,
-        min_samples: 67,
-        min_leaf_samples: 24,
-        split_cost: 12.0,
         balance_by_cost: true,
         ..Self::DEFAULT
     };
@@ -413,255 +406,12 @@ fn first_stream(image: &Image<'_>, size: usize) -> i16 {
 struct Candidate {
     trees: Vec<Vec<Branch>>,
     contexts: usize,
-    luma_contexts: usize,
-    weighted: bool,
-}
-
-fn train_transformed(
-    image: &Image<'_>,
-    transform: Transform,
-    size: usize,
-    training_patch: Option<(usize, usize)>,
-    wide: bool,
-    bits_per_pixel: f64,
-) -> [Candidate; 2] {
-    let first_stream = first_stream(image, size);
-    let groups = image.width.div_ceil(size) * image.height.div_ceil(size);
-    let thresholds = std::array::from_fn(|p| thresholds(p, size, first_stream, groups));
-    // Use full-width strips when there are few large groups. Distribute a
-    // similar sample count over more area on high-residual larger frames.
-    let train_chroma =
-        wide && size == GROUP && compact_rgb(image) && bits_per_pixel >= DENSE_RESIDUALS;
-    let (strips, strip_height) = if train_chroma {
-        (6, 24)
-    } else if wide && size >= 1024 {
-        match groups {
-            1 => (6, 16),
-            2..=4 => (8, 24),
-            _ => (0, 0),
-        }
-    } else {
-        (0, 0)
-    };
-    let spread = wide && size >= 1024 && groups > 4 && bits_per_pixel >= DENSE_RESIDUALS;
-    let patch = if strips != 0 {
-        (size, strip_height)
-    } else if spread {
-        (160, 96)
-    } else if wide {
-        (128, 64)
-    } else {
-        training_patch.unwrap_or(match size {
-            1024.. => (96, 48),
-            512.. => super::layout::SINGLE_PATCH,
-            _ => (40, 18),
-        })
-    };
-    let sparse = strips != 0 || spread || (wide && (groups > 16 || (size < 1024 && groups > 4)));
-    let patch_starts = |span: usize, patch: usize| {
-        if wide {
-            [span / 4, span * 3 / 4]
-                .map(|center| center.saturating_sub(patch / 2).min(span - patch))
-        } else {
-            super::layout::patch_starts(span, patch)
-        }
-    };
-    let mut samples = vec![Vec::new(); image.channels];
-    let mut planes = vec![Vec::new(); image.channels];
-    let mut luma_errors = Vec::new();
-    const PROP_LUT_MIN: i16 = -130;
-    const PROP_LUT_MAX: i16 = 256;
-    const PROP_LUT_LEN: usize = (PROP_LUT_MAX - PROP_LUT_MIN + 1) as usize;
-    let prop_lut: [[u8; PROP_LUT_LEN]; PROPERTIES.len()] = std::array::from_fn(|p| {
-        if p < 3 {
-            [0; PROP_LUT_LEN]
-        } else {
-            std::array::from_fn(|i| {
-                let v = i as i16 + PROP_LUT_MIN;
-                thresholds[p].partition_point(|&t| v > t) as u8
-            })
-        }
-    });
-    let coord_lut_len = size + 1;
-    let y_lut: Vec<u8> = (0..coord_lut_len)
-        .map(|v| thresholds[1].partition_point(|&t| v as i16 > t) as u8)
-        .collect();
-    let x_lut: Vec<u8> = (0..coord_lut_len)
-        .map(|v| thresholds[2].partition_point(|&t| v as i16 > t) as u8)
-        .collect();
-    for (index, (x, y)) in image.groups(size).enumerate() {
-        let width = size.min(image.width - x);
-        let height = size.min(image.height - y);
-        let patch_width = width.min(patch.0);
-        let patch_height = height.min(patch.1);
-        let x_starts = patch_starts(width, patch_width);
-        let y_starts = patch_starts(height, patch_height);
-        let stream = first_stream + index as i16;
-        let stream_bucket = thresholds[0].partition_point(|&t| stream > t) as u8;
-        let rows = if strips != 0 { strips } else { 2 };
-        for row in 0..rows {
-            let dy = if strips != 0 {
-                (height - patch_height) * (2 * row + 1) / (2 * strips)
-            } else {
-                y_starts[row]
-            };
-            for &dx in &x_starts[..if strips != 0 { 1 } else { 2 }] {
-                fill_planes(
-                    image,
-                    transform,
-                    x + dx,
-                    y + dy,
-                    patch_width,
-                    patch_height,
-                    &mut planes,
-                );
-                fill_reference_residuals(&planes[0], patch_width, &mut luma_errors);
-                for (channel, (plane, samples)) in planes.iter().zip(&mut samples).enumerate() {
-                    let use_luma = luma_property(channel).is_some();
-                    let mut weighted = (channel == 0 || train_chroma)
-                        .then(|| super::super::weighted::Predictor::new(patch_width));
-                    for py in 0..patch_height {
-                        let y_bucket = y_lut[(dy + py).min(size)];
-                        let mut prev = 0;
-                        for px in 0..patch_width {
-                            let near = neighbors(plane, patch_width, px, py);
-                            let gradient = near.residual(Predictor::Gradient);
-                            let (wp, error) = weighted
-                                .as_mut()
-                                .map_or((gradient, 0), |wp| weighted_residual(wp, px, near));
-                            let previous_gradient = prev;
-                            prev = near.left + near.top - near.diagonal;
-                            if px < 2
-                                || py < 2
-                                || px + 2 >= patch_width
-                                || (sparse && (px + dx + 2 * py + dy + index) % 2 != 0)
-                            {
-                                continue;
-                            }
-                            let properties = features(
-                                near,
-                                dx + px,
-                                dy + py,
-                                stream,
-                                previous_gradient,
-                                error,
-                                if use_luma {
-                                    luma_errors[py * patch_width + px]
-                                } else {
-                                    0
-                                },
-                            );
-                            let (symbol, _, extra) = UINT.token(gradient);
-                            let (wp_symbol, _, wp_extra) = UINT.token(wp);
-                            let mut buckets = [0u8; PROPERTIES.len()];
-                            buckets[0] = stream_bucket;
-                            buckets[1] = y_bucket;
-                            buckets[2] = x_lut[(dx + px).min(size)];
-                            for p in 3..PROPERTIES.len() {
-                                let idx =
-                                    (properties[p].clamp(PROP_LUT_MIN, PROP_LUT_MAX) - PROP_LUT_MIN)
-                                        as usize;
-                                buckets[p] = prop_lut[p][idx];
-                            }
-                            samples.push(Sample {
-                                buckets,
-                                symbols: [symbol as u8, wp_symbol as u8],
-                                extra: [extra, wp_extra],
-                            });
-                        }
-                        if let Some(wp) = &mut weighted {
-                            wp.end_row();
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let (leaves, limits) = if train_chroma {
-        (
-            128,
-            TreeLimits {
-                weighted_penalty: 0.03,
-                ..TreeLimits::WIDE
-            },
-        )
-    } else if wide {
-        (128, TreeLimits::WIDE)
-    } else {
-        (384 / image.channels, TreeLimits::DEFAULT)
-    };
-    let n_log_n: Vec<_> = (0..=samples[0].len())
-        .map(|n| {
-            let n = n as f64;
-            n * n.max(1.0).log2()
-        })
-        .collect();
-    let fit = |samples: Vec<Sample>, allow_weighted| {
-        let len = samples.len();
-        let mut trainer = Trainer {
-            samples,
-            thresholds,
-            n_log_n: &n_log_n,
-            tree: Vec::new(),
-            contexts: 0,
-            allow_weighted,
-            secondary: Predictor::Weighted,
-            use_pixel_values: false,
-            limits,
-        };
-        trainer.grow(0, len, 0, leaves);
-        (trainer.tree, trainer.samples)
-    };
-
-    // Only the luma predictor differs between the two candidates.
-    #[cfg(feature = "parallel")]
-    let (gradient, trees) = {
-        use rayon::prelude::*;
-        let mut it = samples.into_iter();
-        let luma_samples = it.next().unwrap();
-        let chroma_samples: Vec<_> = it.collect();
-        let ((gradient, luma_weighted), chroma_trees) = rayon::join(
-            || {
-                let (gradient, luma_samples) = fit(luma_samples, false);
-                let (luma_weighted, _) = fit(luma_samples, true);
-                (gradient, luma_weighted)
-            },
-            || {
-                chroma_samples
-                    .into_par_iter()
-                    .map(|samples| fit(samples, train_chroma).0)
-                    .collect::<Vec<_>>()
-            },
-        );
-        let mut trees = Vec::with_capacity(1 + chroma_trees.len());
-        trees.push(luma_weighted);
-        trees.extend(chroma_trees);
-        (gradient, trees)
-    };
-    #[cfg(not(feature = "parallel"))]
-    let (gradient, trees) = {
-        let (gradient, luma_samples) = fit(std::mem::take(&mut samples[0]), false);
-        samples[0] = luma_samples;
-        let trees: Vec<_> = samples
-            .into_iter()
-            .enumerate()
-            .map(|(channel, samples)| fit(samples, channel == 0 || train_chroma).0)
-            .collect();
-        (gradient, trees)
-    };
-    let mut gradient_trees = trees.clone();
-    gradient_trees[0] = gradient;
-    [
-        Candidate::new(trees, true),
-        Candidate::new(gradient_trees, false),
-    ]
 }
 
 impl Candidate {
-    fn new(mut trees: Vec<Vec<Branch>>, weighted: bool) -> Self {
+    fn new(mut trees: Vec<Vec<Branch>>, _weighted: bool) -> Self {
         let mut contexts = 0;
-        let mut luma_contexts = 0;
-        for (channel, tree) in trees.iter_mut().enumerate() {
+        for tree in &mut trees {
             let offset = contexts;
             for branch in tree {
                 if let Branch::Leaf { context, .. } = branch {
@@ -669,16 +419,8 @@ impl Candidate {
                     contexts += 1;
                 }
             }
-            if channel == 0 {
-                luma_contexts = contexts;
-            }
         }
-        Self {
-            trees,
-            contexts,
-            luma_contexts,
-            weighted,
-        }
+        Self { trees, contexts }
     }
 }
 
@@ -1244,6 +986,116 @@ fn cluster(mut populations: Vec<Population>) -> (Vec<Histogram>, Vec<usize>) {
             clusters.push(candidate);
         }
     }
+    // Stage 2: agglomerative pairwise merging to combine similar clusters
+    // missed by the initial greedy order.
+    let n_clusters = clusters.len();
+    if n_clusters > 1 {
+        let mut alive = vec![true; n_clusters];
+        let mut parent: Vec<usize> = (0..n_clusters).collect();
+        let find_root = |mut id: usize, parent: &[usize]| -> usize {
+            while parent[id] != id {
+                id = parent[id];
+            }
+            id
+        };
+        let mut best_partner = vec![(f64::INFINITY, usize::MAX, 0.0f64); n_clusters];
+        let compute_best = |i: usize,
+                            clusters: &[Cluster],
+                            alive: &[bool],
+                            combined: &mut [u32]|
+         -> (f64, usize, f64) {
+            let mut best = (f64::INFINITY, usize::MAX, 0.0);
+            for j in 0..clusters.len() {
+                if j == i || !alive[j] {
+                    continue;
+                }
+                for ((total, &a), &b) in combined
+                    .iter_mut()
+                    .zip(&clusters[i].tokens)
+                    .zip(&clusters[j].tokens)
+                {
+                    *total = a + b;
+                }
+                let lb = entropy(combined) - clusters[i].bits - clusters[j].bits;
+                if lb >= best.0 || lb >= 16.0 {
+                    continue;
+                }
+                let bits = ans::Model::population_cost(combined);
+                let delta = bits - clusters[i].bits - clusters[j].bits;
+                if delta < best.0 {
+                    best = (delta, j, bits);
+                }
+            }
+            best
+        };
+        for i in 0..n_clusters {
+            best_partner[i] = compute_best(i, &clusters, &alive, combined);
+        }
+        loop {
+            let mut chosen = (0.0f64, usize::MAX, usize::MAX, 0.0f64);
+            for i in 0..n_clusters {
+                if !alive[i] {
+                    continue;
+                }
+                let (delta, j, bits) = best_partner[i];
+                if j != usize::MAX && alive[j] && delta - 4.0 < chosen.0 {
+                    chosen = (delta - 4.0, i, j, bits);
+                }
+            }
+            let (_, keep, drop_idx, merged_bits) = chosen;
+            if keep == usize::MAX {
+                break;
+            }
+            alive[drop_idx] = false;
+            parent[drop_idx] = keep;
+            let [dst_pop, src_pop] = populations
+                .get_disjoint_mut([clusters[keep].leaf, clusters[drop_idx].leaf])
+                .unwrap();
+            dst_pop.add(src_pop);
+            let src_tokens = clusters[drop_idx].tokens;
+            for (a, b) in clusters[keep].tokens.iter_mut().zip(src_tokens) {
+                *a += b;
+            }
+            clusters[keep].bits = merged_bits;
+            best_partner[keep] = compute_best(keep, &clusters, &alive, combined);
+            for i in 0..n_clusters {
+                if !alive[i] || i == keep {
+                    continue;
+                }
+                if best_partner[i].1 == drop_idx || best_partner[i].1 == keep {
+                    best_partner[i] = compute_best(i, &clusters, &alive, combined);
+                } else {
+                    for ((total, &a), &b) in combined
+                        .iter_mut()
+                        .zip(&clusters[i].tokens)
+                        .zip(&clusters[keep].tokens)
+                    {
+                        *total = a + b;
+                    }
+                    let lb = entropy(combined) - clusters[i].bits - clusters[keep].bits;
+                    if lb < best_partner[i].0 && lb < 16.0 {
+                        let bits = ans::Model::population_cost(combined);
+                        let delta = bits - clusters[i].bits - clusters[keep].bits;
+                        if delta < best_partner[i].0 {
+                            best_partner[i] = (delta, keep, bits);
+                        }
+                    }
+                }
+            }
+        }
+        let mut dense_id = vec![0usize; n_clusters];
+        let mut kept = Vec::with_capacity(n_clusters);
+        for (old_id, c) in clusters.into_iter().enumerate() {
+            if alive[old_id] {
+                dense_id[old_id] = kept.len();
+                kept.push(c);
+            }
+        }
+        for entry in &mut map {
+            *entry = dense_id[find_root(*entry, &parent)];
+        }
+        clusters = kept;
+    }
     #[cfg(feature = "parallel")]
     let histograms = if clusters.len() > 1 {
         use rayon::prelude::*;
@@ -1311,6 +1163,7 @@ impl SampledPopulation {
     }
 }
 
+#[cfg(test)]
 fn count_sample(
     residuals: &[u32],
     floor: usize,
@@ -1391,120 +1244,6 @@ impl PlanCounts {
     }
 }
 
-fn select_plan<'a>(
-    image: &Image<'_>,
-    transform: Transform,
-    size: usize,
-    candidates: &[Candidate],
-    reference: impl Fn(usize) -> (usize, &'a ModelSet),
-    allow_literals: bool,
-) -> Option<(usize, usize)> {
-    let mut weighted = PlanCounts::new(candidates[0].contexts);
-    let mut gradient = PlanCounts::new(candidates[1].luma_contexts);
-    let mut previous = [Vec::new(), Vec::new()];
-    let mut planes = vec![Vec::new(); image.channels];
-    let mut buffers = ScanBuffers::default();
-    let mut pixels = 0;
-    let first_stream = first_stream(image, size);
-    for (index, (x, y)) in image.groups(size).enumerate() {
-        let width = size.min(image.width - x);
-        let height = size.min(image.height - y);
-        // Longer rows preserve the runs that a small square patch would cut short.
-        let (patch_width, patch_height) = (width.min(384), height.min(12));
-        let (region, models) = reference(y);
-        let populations = &mut previous[region];
-        populations.resize_with(models.contexts, SampledPopulation::default);
-        let stream = first_stream + index as i16;
-        let inset = width - patch_width;
-        let offsets = [inset / 4, inset * 3 / 4];
-        let repeats = u32::from(offsets[0] == offsets[1]) + 1;
-        for &dx in &offsets[..3 - repeats as usize] {
-            let dy = (height - patch_height) / 2;
-            fill_planes(
-                image,
-                transform,
-                x + dx,
-                y + dy,
-                patch_width,
-                patch_height,
-                &mut planes,
-            );
-            buffers.luma_errors.clear();
-            for (channel, plane) in planes.iter().enumerate() {
-                scan_plane(
-                    plane,
-                    patch_width,
-                    models.models[channel],
-                    models.offsets[channel],
-                    &mut buffers.residuals,
-                );
-                count_sample(&buffers.residuals, DEFAULT_RUN_FLOOR, populations, repeats);
-                for (candidate, counts) in [
-                    (&candidates[0], &mut weighted),
-                    (&candidates[1], &mut gradient),
-                ]
-                .into_iter()
-                .take(if channel == 0 { 2 } else { 1 })
-                {
-                    scan_patch(
-                        &candidate.trees[channel],
-                        plane,
-                        patch_width,
-                        stream,
-                        (dx, dy),
-                        luma_property(channel).map(|_| planes[0].as_slice()),
-                        &mut buffers,
-                    );
-                    counts.add(&buffers.residuals, repeats);
-                }
-            }
-            pixels += patch_width * patch_height * repeats as usize;
-        }
-    }
-    let old_bits = previous
-        .iter()
-        .flatten()
-        .map(SampledPopulation::estimate)
-        .sum::<f64>();
-    let gain_per_pixel = if image.width * image.height > 1_000_000 {
-        0.025
-    } else {
-        0.09
-    };
-    let mut limit = old_bits - pixels as f64 * gain_per_pixel;
-    let mut best = None;
-    let weighted = weighted.costs();
-    let gradient = gradient.costs();
-    for (index, candidate) in candidates.iter().enumerate() {
-        // Account for tree and histogram overhead. Prefer the faster predictor on a near tie.
-        let overhead = candidate.contexts as f64 * 9.0
-            + if candidate.weighted {
-                pixels as f64 * 0.012
-            } else {
-                0.0
-            };
-        for (&floor, (weighted, gradient)) in RUN_FLOORS.iter().zip(weighted.iter().zip(&gradient))
-        {
-            if floor == LITERALS_ONLY && !allow_literals {
-                continue;
-            }
-            let bits = if candidate.weighted {
-                weighted.iter().sum::<f64>()
-            } else {
-                gradient
-                    .iter()
-                    .chain(&weighted[candidates[0].luma_contexts..])
-                    .sum::<f64>()
-            } + overhead;
-            if bits < limit {
-                limit = bits;
-                best = Some((index, floor));
-            }
-        }
-    }
-    best
-}
-
 pub(crate) fn group_workers(pixels: usize) -> usize {
     #[cfg(feature = "parallel")]
     {
@@ -1537,407 +1276,31 @@ pub(super) fn try_encode<'a>(
     image: &Image<'_>,
     transform: Transform,
     size: usize,
-    training_patch: Option<(usize, usize)>,
-    reference: impl Fn(usize) -> (usize, &'a ModelSet),
+    _training_patch: Option<(usize, usize)>,
+    _reference: impl Fn(usize) -> (usize, &'a ModelSet),
     try_rgb: bool,
-    bits_per_pixel: f64,
+    _bits_per_pixel: f64,
 ) -> Option<Vec<u8>> {
-    let groups = image.width.div_ceil(size) * image.height.div_ceil(size);
-    let small_rgb = try_rgb && image.width.max(image.height) <= 2 * GROUP;
-    let wide = !small_rgb && image.width * image.height >= 128_000 && groups <= 32;
-    let candidates =
-        train_transformed(image, transform, size, training_patch, wide, bits_per_pixel);
-    let (index, floor) = select_plan(image, transform, size, &candidates, reference, wide)?;
-    // Short isolated runs rarely repay copy metadata on dense, compact photos.
-    let floor = if !try_rgb && compact_rgb(image) && bits_per_pixel >= 4.0 {
-        LITERALS_ONLY
-    } else {
-        floor
-    };
-    let [weighted, gradient] = candidates;
-    let transformed = if index == 0 { weighted } else { gradient };
     if !try_rgb {
-        return Some(encode_candidate(image, transform, size, transformed, floor));
-    }
-    let rgb = train_rgb(image, size);
-    let prefer_rgb = sample_prefers_rgb(
-        image,
-        size,
-        [
-            (transform, &transformed, floor),
-            (Transform::Rgb, &rgb, LITERALS_ONLY),
-        ],
-    );
-    if prefer_rgb {
-        return Some(encode_candidate(
-            image,
-            Transform::Rgb,
-            size,
-            rgb,
-            LITERALS_ONLY,
-        ));
+        return Some(deep::encode(image, transform, size));
     }
     #[cfg(feature = "parallel")]
     let (mut output, rgb) = rayon::join(
-        || encode_candidate(image, transform, size, transformed, floor),
-        || encode_candidate(image, Transform::Rgb, size, rgb, LITERALS_ONLY),
+        || deep::encode(image, transform, size),
+        || deep::encode(image, Transform::Rgb, size),
     );
     #[cfg(not(feature = "parallel"))]
     let (mut output, rgb) = (
-        encode_candidate(image, transform, size, transformed, floor),
-        encode_candidate(image, Transform::Rgb, size, rgb, LITERALS_ONLY),
+        deep::encode(image, transform, size),
+        deep::encode(image, Transform::Rgb, size),
     );
     super::super::keep_smaller(&mut output, rgb);
     Some(output)
 }
 
-const RGB_SAMPLE_STRIDE: usize = 5;
-// Covers two differences of 8-bit samples and coordinates within a 512 group.
-const RGB_PROPERTY_LIMIT: i16 = 511;
-type RgbBuckets = [[u8; 2 * RGB_PROPERTY_LIMIT as usize + 1]; PROPERTIES.len()];
-
-fn collect_rgb_samples(
-    image: &Image<'_>,
-    size: usize,
-    channel: usize,
-    first_stream: i16,
-    stream_thresholds: &[i16],
-    buckets: &RgbBuckets,
-    samples: &mut Vec<Sample>,
-) {
-    let channels = image.channels;
-    let use_luma = luma_property(channel).is_some();
-    for (index, (x, y)) in image.groups(size).enumerate() {
-        let width = size.min(image.width - x);
-        let height = size.min(image.height - y);
-        let row = |y| &image.samples[(y * image.width + x) * channels..][..width * channels];
-        let stream = first_stream + index as i16;
-        let stream_bucket = stream_thresholds.partition_point(|&t| stream > t) as u8;
-        for py in 2..height {
-            let current = row(y + py);
-            let top = row(y + py - 1);
-            let above_top = row(y + py - 2);
-            // Stagger the columns across rows and groups, with complete neighbors
-            // at every training point. Visit only the sampled columns.
-            let phase = (2 * (py + index) + 2) % RGB_SAMPLE_STRIDE;
-            let start = 2 + (RGB_SAMPLE_STRIDE - phase) % RGB_SAMPLE_STRIDE;
-            for px in (start..width.saturating_sub(2)).step_by(RGB_SAMPLE_STRIDE) {
-                let pixel = px * channels;
-                let at = pixel + channel;
-                let west = at - channels;
-                let west2 = west - channels;
-                let near = Neighbors {
-                    value: i16::from(current[at]),
-                    left: i16::from(current[west]),
-                    top: i16::from(top[at]),
-                    diagonal: i16::from(top[west]),
-                    top_right: i16::from(top[at + channels]),
-                    top_far_right: i16::from(top[at + 2 * channels]),
-                    left_left: i16::from(current[west2]),
-                    top_top: i16::from(above_top[at]),
-                };
-                let previous_gradient = near.left_left + near.diagonal - i16::from(top[west2]);
-                let luma_error = if use_luma {
-                    let left = i16::from(current[pixel - channels]);
-                    let north = i16::from(top[pixel]);
-                    let diagonal = i16::from(top[pixel - channels]);
-                    i16::from(current[pixel])
-                        - (left + north - diagonal).clamp(left.min(north), left.max(north))
-                } else {
-                    0
-                };
-                let properties = features(near, px, py, 0, previous_gradient, 0, luma_error);
-                let mut quantized = std::array::from_fn(|p| {
-                    buckets[p][(properties[p] + RGB_PROPERTY_LIMIT) as usize]
-                });
-                quantized[0] = stream_bucket;
-                let (symbol, _, extra) = UINT.token(near.residual(Predictor::Gradient));
-                samples.push(Sample {
-                    buckets: quantized,
-                    symbols: [symbol as u8; 2],
-                    extra: [extra; 2],
-                });
-            }
-        }
-    }
-}
-
-fn train_rgb(image: &Image<'_>, size: usize) -> Candidate {
-    let columns = image.width.div_ceil(size);
-    let groups = columns * image.height.div_ceil(size);
-    let first_stream = first_stream(image, size);
-    let thresholds = std::array::from_fn(|p| thresholds(p, size, first_stream, groups));
-    let buckets: RgbBuckets = std::array::from_fn(|p| {
-        std::array::from_fn(|value| {
-            thresholds[p].partition_point(|&t| value as i16 - RGB_PROPERTY_LIMIT > t) as u8
-        })
-    });
-    let capacity = (image.width / RGB_SAMPLE_STRIDE + columns) * image.height;
-    let n_log_n: Vec<_> = (0..=capacity)
-        .map(|n| n as f64 * (n.max(1) as f64).log2())
-        .collect();
-    #[cfg(feature = "parallel")]
-    let trees: Vec<_> = {
-        use rayon::prelude::*;
-        (0..image.channels)
-            .into_par_iter()
-            .map(|channel| {
-                let mut samples = Vec::with_capacity(capacity);
-                collect_rgb_samples(
-                    image,
-                    size,
-                    channel,
-                    first_stream,
-                    &thresholds[0],
-                    &buckets,
-                    &mut samples,
-                );
-                let len = samples.len();
-                let mut trainer = Trainer {
-                    samples,
-                    thresholds,
-                    n_log_n: &n_log_n,
-                    tree: Vec::new(),
-                    contexts: 0,
-                    allow_weighted: false,
-                    secondary: Predictor::Weighted,
-                    use_pixel_values: false,
-                    limits: TreeLimits::RGB,
-                };
-                // A 128-leaf binary tree fits in the byte-indexed, 255-node lookup.
-                trainer.grow(0, len, 0, 128);
-                trainer.tree
-            })
-            .collect()
-    };
-    #[cfg(not(feature = "parallel"))]
-    let trees: Vec<_> = {
-        let mut trees = Vec::with_capacity(image.channels);
-        let mut samples = Vec::with_capacity(capacity);
-        for channel in 0..image.channels {
-            collect_rgb_samples(
-                image,
-                size,
-                channel,
-                first_stream,
-                &thresholds[0],
-                &buckets,
-                &mut samples,
-            );
-            let len = samples.len();
-            let mut trainer = Trainer {
-                samples,
-                thresholds,
-                n_log_n: &n_log_n,
-                tree: Vec::new(),
-                contexts: 0,
-                allow_weighted: false,
-                secondary: Predictor::Weighted,
-                use_pixel_values: false,
-                limits: TreeLimits::RGB,
-            };
-            // A 128-leaf binary tree fits in the byte-indexed, 255-node lookup.
-            trainer.grow(0, len, 0, 128);
-            trees.push(trainer.tree);
-            samples = trainer.samples;
-            samples.clear();
-        }
-        trees
-    };
-    Candidate::new(trees, false)
-}
-
 #[cfg(test)]
 pub(crate) fn encode_rgb(image: &Image<'_>) -> Vec<u8> {
-    encode_candidate(
-        image,
-        Transform::Rgb,
-        GROUP,
-        train_rgb(image, GROUP),
-        LITERALS_ONLY,
-    )
-}
-
-fn sample_prefers_rgb(
-    image: &Image<'_>,
-    size: usize,
-    plans: [(Transform, &Candidate, usize); 2],
-) -> bool {
-    let mut counts =
-        plans.map(|(_, candidate, _)| vec![SampledPopulation::default(); candidate.contexts]);
-    let mut planes = vec![Vec::new(); image.channels];
-    let mut buffers = ScanBuffers::default();
-    let first_stream = first_stream(image, size);
-    let mut pixels = 0;
-    for (index, (x, y)) in image.groups(size).enumerate() {
-        let width = size.min(image.width - x);
-        let height = size.min(image.height - y);
-        let strip_height = height.min(8);
-        let strips = if height >= 32 { 3 } else { 1 };
-        for strip in 0..strips {
-            let dy = (height - strip_height) * (2 * strip + 1) / (2 * strips);
-            for (&(transform, candidate, floor), populations) in plans.iter().zip(&mut counts) {
-                fill_planes(
-                    image,
-                    transform,
-                    x,
-                    y + dy,
-                    width,
-                    strip_height,
-                    &mut planes,
-                );
-                buffers.luma_errors.clear();
-                for (channel, plane) in planes.iter().enumerate() {
-                    scan_patch(
-                        &candidate.trees[channel],
-                        plane,
-                        width,
-                        first_stream + index as i16,
-                        (0, dy),
-                        luma_property(channel).map(|_| planes[0].as_slice()),
-                        &mut buffers,
-                    );
-                    count_sample(&buffers.residuals, floor, populations, 1);
-                }
-            }
-            pixels += width * strip_height;
-        }
-    }
-    let [transformed, rgb] =
-        counts.map(|counts| counts.iter().map(SampledPopulation::estimate).sum::<f64>());
-    // Reserve the one-encode path for a clear lead across the validation strips.
-    transformed - rgb > (0.12 * pixels as f64).max(0.06 * transformed)
-}
-
-fn encode_candidate(
-    image: &Image<'_>,
-    transform: Transform,
-    size: usize,
-    candidate: Candidate,
-    floor: usize,
-) -> Vec<u8> {
-    let Candidate {
-        trees, contexts, ..
-    } = candidate;
-    let groups: Vec<_> = image.groups(size).collect();
-    let count = groups.len();
-    let first_stream = first_stream(image, size);
-    let compact = image.samples.len() * std::mem::size_of::<u32>() > TOKEN_BUDGET;
-    let cache_owned = floor == LITERALS_ONLY && !compact;
-    let make_scanner = || {
-        let mut planes = vec![Vec::new(); image.channels];
-        let mut buffers = ScanBuffers::default();
-        let trees = &trees;
-        let groups = &groups;
-        move |index: usize, mut populations: Option<&mut [Population]>, group: &mut Vec<u32>| {
-            let (x, y) = groups[index];
-            let width = size.min(image.width - x);
-            let height = size.min(image.height - y);
-            fill_planes(image, transform, x, y, width, height, &mut planes);
-            buffers.luma_errors.clear();
-            group.clear();
-            if cache_owned || size >= 2 * GROUP {
-                // Avoid growing a large scan buffer once per channel.
-                group.reserve_exact(width * height * image.channels);
-            }
-            for (channel, (plane, tree)) in planes.iter().zip(trees).enumerate() {
-                scan_patch(
-                    tree,
-                    plane,
-                    width,
-                    first_stream + index as i16,
-                    (0, 0),
-                    luma_property(channel).map(|_| planes[0].as_slice()),
-                    &mut buffers,
-                );
-                pack_runs(&buffers.residuals, floor, populations.as_deref_mut(), group);
-            }
-        }
-    };
-    let batch_size = count.div_ceil(group_workers(image.width * image.height));
-    let ranges: Vec<_> = (0..count)
-        .step_by(batch_size)
-        .map(|start| start..(start + batch_size).min(count))
-        .collect();
-    let budget = TOKEN_BUDGET / ranges.len();
-    let batches = ordered_batches(ranges, |range| {
-        let mut populations = vec![Population::default(); contexts];
-        let mut cache = TokenCache::new(budget, compact);
-        let mut scan = make_scanner();
-        let mut scratch = Vec::new();
-        let start = range.start;
-        for index in range {
-            scan(index, Some(&mut populations), &mut scratch);
-            if cache_owned {
-                // Literal streams have one token per sample. Retain the scan buffer.
-                cache.push_wide(std::mem::take(&mut scratch));
-            } else {
-                cache.push(&scratch);
-            }
-        }
-        (start, cache, populations)
-    });
-    let mut caches = Vec::with_capacity(batches.len());
-    let mut batches = batches.into_iter();
-    let (start, cache, mut populations) = batches.next().unwrap();
-    caches.push((start, cache));
-    for (start, cache, batch_populations) in batches {
-        for (total, local) in populations.iter_mut().zip(&batch_populations) {
-            total.add(local);
-        }
-        caches.push((start, cache));
-    }
-    let copies = has_copies(&populations);
-    let (histograms, remap) = cluster(populations);
-    let mut global = BitWriter::default();
-    global.put(1, 1);
-    global.put(1, 1);
-    let mut map = write_contexts(&trees, &mut global);
-    for index in &mut map {
-        *index = remap[*index];
-    }
-    config(&mut global, &map, &histograms, copies);
-    write_header(&mut global, transform);
-    // A one-group image stores the global and group data in a single stream.
-    let mut single_header = (count == 1).then(|| std::mem::take(&mut global));
-    let batches = caches
-        .into_iter()
-        .map(|(start, cache)| (start, cache, single_header.take()))
-        .collect();
-    let encoded = ordered_batches(batches, |(start, cache, mut single_header)| {
-        let mut scan = make_scanner();
-        let mut scratch = Vec::new();
-        let mut encoder = ans::Encoder::new();
-        cache
-            .groups
-            .into_iter()
-            .enumerate()
-            .map(|(offset, tokens)| {
-                let mut writer = single_header.take().unwrap_or_else(|| {
-                    let mut writer = BitWriter::default();
-                    super::super::write_modular_header(&mut writer, false, None);
-                    writer
-                });
-                if let Some(tokens) = tokens {
-                    tokens.encode(&histograms, &remap, &mut writer, &mut encoder);
-                } else {
-                    scan(start + offset, None, &mut scratch);
-                    encode_group(
-                        scratch.iter().rev().copied(),
-                        &histograms,
-                        &remap,
-                        &mut writer,
-                        &mut encoder,
-                    );
-                }
-                writer.output
-            })
-            .collect::<Vec<_>>()
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    image.assemble(size, global, encoded)
+    deep::encode(image, Transform::Rgb, GROUP)
 }
 
 #[cfg(test)]

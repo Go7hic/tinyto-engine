@@ -3,14 +3,14 @@ use super::{
     frequencies_for_groups, prefix, tile_positions, write_image,
 };
 
-const MAX_GROUPS: usize = 16;
-const ITERATIONS: usize = 6;
+const MAX_GROUPS: usize = 48;
+const ITERATIONS: usize = 10;
 const NEW_SYMBOL_BITS: f32 = 6.0;
 /// Bits charged per neighbor (left, top) with a different group.
 const NEIGHBOR_PENALTY: f32 = 4.0;
 const COLD_TILE_BITS: [u8; 3] = [3, 4, 5];
 /// Images at most this large get extra clustering passes.
-pub(super) const SMALL_PIXELS: usize = 160 * 1024;
+pub(super) const SMALL_PIXELS: usize = 512 * 1024;
 
 /// Symbols of one token in a flat alphabet: green (with cache), red, blue,
 /// alpha, distance.
@@ -95,7 +95,7 @@ fn tile_histograms(
     histograms
 }
 
-fn histogram_cost(counts: &[u32], green: usize, slog: &[f64]) -> f64 {
+fn histogram_cost(counts: &[u32], green: usize, slog: &[f64], sym_overhead: f64) -> f64 {
     let ranges = [
         0..green,
         green..green + 256,
@@ -115,16 +115,22 @@ fn histogram_cost(counts: &[u32], green: usize, slog: &[f64]) -> f64 {
         }
         if total != 0 {
             bits += if used > 1 {
-                crate::slog_f64(slog, total) - symbols
+                crate::slog_f64(slog, total) - symbols + 20.0 + sym_overhead * f64::from(used)
             } else {
-                0.0
-            } + f64::from(16 + 9 * used);
+                12.0
+            };
         }
     }
     bits
 }
 
-fn histogram_pair_cost(a: &[u32], b: &[u32], green: usize, slog: &[f64]) -> f64 {
+fn histogram_pair_cost(
+    a: &[u32],
+    b: &[u32],
+    green: usize,
+    slog: &[f64],
+    sym_overhead: f64,
+) -> f64 {
     let ranges = [
         0..green,
         green..green + 256,
@@ -145,10 +151,10 @@ fn histogram_pair_cost(a: &[u32], b: &[u32], green: usize, slog: &[f64]) -> f64 
         }
         if total != 0 {
             bits += if used > 1 {
-                crate::slog_f64(slog, total) - symbols
+                crate::slog_f64(slog, total) - symbols + 20.0 + sym_overhead * f64::from(used)
             } else {
-                0.0
-            } + f64::from(16 + 9 * used);
+                12.0
+            };
         }
     }
     bits
@@ -237,6 +243,90 @@ fn seed_labels(
     (labels, groups)
 }
 
+/// Farthest-point seeding over compact per-tile channel/token feature vectors
+/// so tiles with distinct color or copy distributions start in separate clusters.
+fn seed_diverse(
+    tiles: &[Vec<(u32, u32)>],
+    green: usize,
+    initial_groups: usize,
+) -> (Vec<u8>, usize) {
+    const FEAT: usize = 10;
+    let groups = initial_groups.min(tiles.len()).max(1);
+    if groups <= 1 {
+        return (vec![0u8; tiles.len()], 1);
+    }
+    let features: Vec<[f32; FEAT]> = tiles
+        .iter()
+        .map(|tile| {
+            let mut f = [0.0f32; FEAT];
+            let mut total = 0.0f32;
+            for &(symbol, count) in tile {
+                let c = count as f32;
+                total += c;
+                let s = symbol as usize;
+                if s < 256 {
+                    let m = (s as u8 as i8).unsigned_abs();
+                    f[if m == 0 { 0 } else if m <= 4 { 1 } else { 2 }] += c;
+                } else if s < 280 {
+                    f[3] += c;
+                } else if s < green {
+                    f[4] += c;
+                } else if s < green + 256 {
+                    let m = ((s - green) as u8 as i8).unsigned_abs();
+                    f[if m <= 2 { 5 } else { 6 }] += c;
+                } else if s < green + 512 {
+                    let m = ((s - green - 256) as u8 as i8).unsigned_abs();
+                    f[if m <= 2 { 7 } else { 8 }] += c;
+                } else {
+                    f[9] += c;
+                }
+            }
+            if total > 0.0 {
+                let inv = 1.0 / total;
+                for v in &mut f {
+                    *v *= inv;
+                }
+            }
+            f
+        })
+        .collect();
+
+    let dist = |a: &[f32; FEAT], b: &[f32; FEAT]| -> f32 {
+        let mut s = 0.0f32;
+        for i in 0..FEAT {
+            let d = a[i] - b[i];
+            s += d * d;
+        }
+        s
+    };
+
+    let mut centers = Vec::with_capacity(groups);
+    let mut min_dist = vec![f32::INFINITY; tiles.len()];
+    let mut labels = vec![0u8; tiles.len()];
+    let mut next_center = 0usize;
+    for g in 0..groups {
+        centers.push(features[next_center]);
+        let mut farthest = 0usize;
+        let mut farthest_d = -1.0f32;
+        for (i, feat) in features.iter().enumerate() {
+            let d = dist(feat, &centers[g]);
+            if d < min_dist[i] {
+                min_dist[i] = d;
+                labels[i] = g as u8;
+            }
+            if min_dist[i] > farthest_d {
+                farthest_d = min_dist[i];
+                farthest = i;
+            }
+        }
+        next_center = farthest;
+        if farthest_d <= 1e-6 {
+            return (labels, g + 1);
+        }
+    }
+    (labels, groups)
+}
+
 fn assign_pass<const G: usize>(
     tiles: &[Vec<(u32, u32)>],
     columns: usize,
@@ -286,6 +376,7 @@ fn cluster_tiles(
     green: usize,
     mut labels: Vec<u8>,
     mut groups: usize,
+    sym_overhead: f64,
 ) -> Vec<u8> {
     if groups <= 1 {
         return labels;
@@ -334,6 +425,10 @@ fn cluster_tiles(
             assign_pass::<4>(tiles, columns, &table, &mut labels, groups)
         } else if groups <= 8 {
             assign_pass::<8>(tiles, columns, &table, &mut labels, groups)
+        } else if groups <= 16 {
+            assign_pass::<16>(tiles, columns, &table, &mut labels, groups)
+        } else if groups <= 32 {
+            assign_pass::<32>(tiles, columns, &table, &mut labels, groups)
         } else {
             assign_pass::<MAX_GROUPS>(tiles, columns, &table, &mut labels, groups)
         };
@@ -382,6 +477,7 @@ fn cluster_tiles(
             &flat_counts[g * alphabet..(g + 1) * alphabet],
             green,
             slog,
+            sym_overhead,
         );
     }
     let mut deltas = [[f64::INFINITY; MAX_GROUPS]; MAX_GROUPS];
@@ -389,7 +485,8 @@ fn cluster_tiles(
         let ca = &flat_counts[a * alphabet..(a + 1) * alphabet];
         for b in a + 1..groups {
             let cb = &flat_counts[b * alphabet..(b + 1) * alphabet];
-            deltas[a][b] = histogram_pair_cost(ca, cb, green, slog) - costs[a] - costs[b];
+            deltas[a][b] =
+                histogram_pair_cost(ca, cb, green, slog, sym_overhead) - costs[a] - costs[b];
         }
     }
     let mut alive = [true; MAX_GROUPS];
@@ -421,6 +518,7 @@ fn cluster_tiles(
             &flat_counts[a * alphabet..(a + 1) * alphabet],
             green,
             slog,
+            sym_overhead,
         );
         alive[b] = false;
         for id in &mut remap[..groups] {
@@ -434,7 +532,7 @@ fn cluster_tiles(
             if i != a && alive[i] {
                 let ci = &flat_counts[i * alphabet..(i + 1) * alphabet];
                 deltas[i.min(a)][i.max(a)] =
-                    histogram_pair_cost(ca, ci, green, slog) - costs[a] - costs[i];
+                    histogram_pair_cost(ca, ci, green, slog, sym_overhead) - costs[a] - costs[i];
             }
         }
     }
@@ -448,6 +546,68 @@ fn cluster_tiles(
     }
     for label in &mut labels {
         *label = rank[remap[usize::from(*label)]];
+    }
+    groups = usize::from(next);
+    // Final refinement passes after merging so boundary tiles snap to merged clusters.
+    for _ in 0..2 {
+        if groups <= 1 {
+            break;
+        }
+        flat_counts[..groups * alphabet].fill(0);
+        for (tile, &label) in tiles.iter().zip(&labels) {
+            let base = usize::from(label) * alphabet;
+            let dst = &mut flat_counts[base..base + alphabet];
+            for &(symbol, count) in tile {
+                dst[symbol as usize] += count;
+            }
+        }
+        for group in 0..groups {
+            let g_counts = &flat_counts[group * alphabet..(group + 1) * alphabet];
+            for range in &ranges {
+                let total: u32 = g_counts[range.clone()].iter().sum();
+                let log_total = crate::log2_f32(log2, total + 1);
+                let new_price = log_total + NEW_SYMBOL_BITS;
+                for (symbol, &count) in (range.start..range.end).zip(&g_counts[range.clone()]) {
+                    table[symbol][group] = if count == 0 {
+                        new_price
+                    } else {
+                        log_total - crate::log2_f32(log2, count)
+                    };
+                }
+            }
+        }
+        let changed = if groups <= 4 {
+            assign_pass::<4>(tiles, columns, &table, &mut labels, groups)
+        } else if groups <= 8 {
+            assign_pass::<8>(tiles, columns, &table, &mut labels, groups)
+        } else if groups <= 16 {
+            assign_pass::<16>(tiles, columns, &table, &mut labels, groups)
+        } else if groups <= 32 {
+            assign_pass::<32>(tiles, columns, &table, &mut labels, groups)
+        } else {
+            assign_pass::<MAX_GROUPS>(tiles, columns, &table, &mut labels, groups)
+        };
+        if !changed {
+            break;
+        }
+        let mut used = [false; MAX_GROUPS];
+        for &label in &labels {
+            used[usize::from(label)] = true;
+        }
+        let mut remap = [0u8; MAX_GROUPS];
+        let mut next = 0u8;
+        for group in 0..groups {
+            if used[group] {
+                remap[group] = next;
+                next += 1;
+            }
+        }
+        if usize::from(next) != groups {
+            for label in &mut labels {
+                *label = remap[usize::from(*label)];
+            }
+            groups = usize::from(next);
+        }
     }
     labels
 }
@@ -481,10 +641,6 @@ pub(super) fn regroup(
             continue;
         }
         valid_bits.push((tile_bits, columns, tiles));
-        // Coarser tiles rarely win once two sizes have been tried.
-        if valid_bits.len() >= 2 {
-            break;
-        }
     }
     if valid_bits.is_empty() {
         return stream;
@@ -496,33 +652,50 @@ pub(super) fn regroup(
     let all_trials: Vec<Vec<(super::Candidate, Option<Groups>)>> =
         crate::par_map(valid_bits, |(tile_bits, columns, tiles)| {
             let histograms = tile_histograms(tokens, cache, width, tile_bits, tiles, green);
-            let seeds = match warm_groups {
+            let seeds: Vec<(Vec<u8>, usize, f64)> = match warm_groups {
                 Some(groups) => {
-                    let labels = groups
+                    let labels: Vec<u8> = groups
                         .labels
                         .iter()
                         .map(|&label| (label >> 8) as u8)
                         .collect();
-                    vec![(labels, groups.count)]
+                    vec![
+                        (labels.clone(), groups.count, 5.0),
+                        (labels, groups.count, 9.0),
+                    ]
                 }
                 None => {
-                    // Small images try both seedings. Larger ones split copy
-                    // tiles from plain ones only when both are common.
+                    // Try both moderate (16) and fine (48) initial cluster counts with
+                    // calibrated Huffman header overheads, plus diverse feature seeding.
                     let copy_tiles = histograms.iter().filter(|tile| has_copy(tile)).count();
                     let balanced = copy_tiles * 4 >= tiles && (tiles - copy_tiles) * 4 >= tiles;
-                    let splits: &[bool] = if width * height <= SMALL_PIXELS {
-                        &[false, true]
-                    } else {
-                        &[balanced]
-                    };
-                    splits
-                        .iter()
-                        .map(|&split| seed_labels(&histograms, alphabet, green, MAX_GROUPS, split))
-                        .collect()
+                    let mut list = Vec::with_capacity(5);
+                    let (q16, g16) = seed_labels(&histograms, alphabet, green, 16, balanced);
+                    list.push((q16, g16, 9.0));
+                    let (q48, g48) =
+                        seed_labels(&histograms, alphabet, green, MAX_GROUPS, balanced);
+                    list.push((q48.clone(), g48, 5.0));
+                    list.push((q48, g48, 9.0));
+                    if width * height <= SMALL_PIXELS {
+                        let (alt_l, alt_g) =
+                            seed_labels(&histograms, alphabet, green, 24, !balanced);
+                        list.push((alt_l, alt_g, 6.0));
+                    }
+                    let (d_labels, d_groups) = seed_diverse(&histograms, green, 32);
+                    list.push((d_labels, d_groups, 5.0));
+                    list
                 }
             };
-            crate::par_map(seeds, |(labels, groups)| {
-                let labels = cluster_tiles(&histograms, columns, alphabet, green, labels, groups);
+            crate::par_map(seeds, |(labels, groups, sym_overhead)| {
+                let labels = cluster_tiles(
+                    &histograms,
+                    columns,
+                    alphabet,
+                    green,
+                    labels,
+                    groups,
+                    sym_overhead,
+                );
                 let count = usize::from(labels.iter().copied().max().unwrap_or(0)) + 1;
                 if count == 1 {
                     let (counts, extra) =

@@ -286,12 +286,18 @@ impl Rate {
                 nearest.saturating_sub(1).max(1),
                 (nearest + 1).min(2047),
             ];
-            let weight = if i == 0 {
+            let base_weight = if i == 0 {
                 0.36
             } else if i < 4 {
                 0.28
             } else {
                 0.25
+            };
+            // Walsh-Hadamard Y2 (plane 1) has Parseval norm 1/16 vs 1/4 for 4x4 DCT.
+            let weight = if plane == 1 {
+                base_weight * 0.25
+            } else {
+                base_weight
             };
             let distortion = |magnitude: u16| {
                 let error = value.abs() - f32::from(magnitude) * fixed_step;

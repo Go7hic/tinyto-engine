@@ -237,6 +237,58 @@ fn encode_bitstream(
         );
         bits
     };
+    let write_color_transform = |bits: &mut BitWriter, color_modes: &[u32], tile_bits: u8| {
+        if color_modes.iter().all(|&m| (m & 0x00ff_ffff) == 0) {
+            return;
+        }
+        let uniform = color_modes.len() >= 2 && color_modes.iter().all(|&m| m == color_modes[0]);
+        let effective_bits = if uniform {
+            let large_bits = (usize::BITS - (width.max(height) - 1).leading_zeros()).min(9) as u8;
+            large_bits.max(tile_bits)
+        } else {
+            tile_bits
+        };
+        bits.put(1, 1);
+        bits.put(1, 2);
+        bits.put(u16::from(effective_bits - 2), 3);
+        if effective_bits != tile_bits {
+            let tile = 1usize << effective_bits;
+            let compact = vec![color_modes[0]; width.div_ceil(tile) * height.div_ceil(tile)];
+            stream::write_image(bits, &compact, width.div_ceil(tile), ImageKind::Subimage);
+        } else {
+            stream::write_image(
+                bits,
+                color_modes,
+                width.div_ceil(1usize << tile_bits),
+                ImageKind::Subimage,
+            );
+        }
+    };
+    let finish_with_color = |pred_bits: BitWriter, residuals: &[u32], kind: ImageKind| {
+        let bit_bytes = |bits: &BitWriter| (bits.output.len() * 8 + usize::from(bits.bits)) as f64 / 8.0;
+        let (c4, c5) = par_join(
+            || {
+                let (cm, cr) = transform::cross_color(residuals, width, height, 4);
+                let mut cb = pred_bits.clone();
+                write_color_transform(&mut cb, &cm, 4);
+                let est = transform::literal_estimate(&cr, width) + bit_bytes(&cb);
+                (est, cb, cr)
+            },
+            || {
+                let (cm, cr) = transform::cross_color(residuals, width, height, 5);
+                let mut cb = pred_bits.clone();
+                write_color_transform(&mut cb, &cm, 5);
+                let est = transform::literal_estimate(&cr, width) + bit_bytes(&cb);
+                (est, cb, cr)
+            },
+        );
+        let (_, best_cb, best_cr) = if c4.0 < c5.0 { c4 } else { c5 };
+        let (plain, colored) = par_join(
+            || finish(pred_bits, residuals, width, kind),
+            || finish(best_cb, &best_cr, width, kind),
+        );
+        plain.smaller(colored)
+    };
     let prediction_header = |modes: &[u32], tile_bits, subtract_green| {
         let original = write_prediction_header(modes, tile_bits, subtract_green);
         if modes.len() < 2 || modes.iter().any(|&mode| mode != modes[0]) {
@@ -484,6 +536,25 @@ fn encode_bitstream(
             },
         );
 
+        // Also keep a close runner-up so optimal DP + meta-Huffman refinement
+        // can decide between close transform pipelines (e.g. Pred+Color vs Green vs Raw).
+        let mut runner_up: Option<Choice> = None;
+        let consider = |best: &mut Choice, runner_up: &mut Option<Choice>, cand: Choice| {
+            if cand.byte_len().div_ceil(2) < best.byte_len().div_ceil(2) {
+                let prev = std::mem::replace(best, cand);
+                if runner_up
+                    .as_ref()
+                    .is_none_or(|r| prev.byte_len() < r.byte_len())
+                {
+                    *runner_up = Some(prev);
+                }
+            } else if runner_up
+                .as_ref()
+                .is_none_or(|r| cand.byte_len() < r.byte_len())
+            {
+                *runner_up = Some(cand);
+            }
+        };
         best = green_choice;
         let green_len = best.byte_len();
         match pred_result {
@@ -492,33 +563,59 @@ fn encode_bitstream(
                 residuals,
                 estimate,
             } => {
-                // Photographic residuals are mostly literals, so their literal
-                // entropy ranks the two predictors well enough to stream only
-                // one. Prediction that cannot beat the green stream even by this
-                // estimate does not get the slower selection.
-                let entropy = (estimate <= best.byte_len() as f64)
-                    .then(|| {
-                        transform::predict_entropy(&green, width, height, ENTROPY_TILE_BITS, false)
-                    })
-                    .filter(|(_, residuals)| {
-                        transform::literal_estimate(residuals, width) < estimate
-                    });
-                let candidate = match entropy {
-                    Some((modes, residuals)) => finish(
-                        prediction_header(&modes, ENTROPY_TILE_BITS, true),
-                        &residuals,
-                        width,
-                        ImageKind::PhotoResiduals,
-                    ),
-                    None => finish(
+                // Evaluate predictor tile sizes 3 (8x8) and 4 (16x16) on SubtractGreen,
+                // plus Predictor+CrossColor directly on raw RGB pixels.
+                let bit_bytes =
+                    |bits: &BitWriter| (bits.output.len() * 8 + usize::from(bits.bits)) as f64 / 8.0;
+                if estimate <= best.byte_len() as f64 * 1.08 {
+                    let ((e3, e4), raw_pred) = par_join(
+                        || {
+                            par_join(
+                                || {
+                                    let (m, r) =
+                                        transform::predict_entropy(&green, width, height, 3, false);
+                                    let h = prediction_header(&m, 3, true);
+                                    let est = transform::literal_estimate(&r, width) + bit_bytes(&h);
+                                    (est, h, r)
+                                },
+                                || {
+                                    let (m, r) =
+                                        transform::predict_entropy(&green, width, height, 4, false);
+                                    let h = prediction_header(&m, 4, true);
+                                    let est = transform::literal_estimate(&r, width) + bit_bytes(&h);
+                                    (est, h, r)
+                                },
+                            )
+                        },
+                        || {
+                            let (m, r) =
+                                transform::predict_entropy(&pixels, width, height, 4, false);
+                            let h = prediction_header(&m, 4, false);
+                            (h, r)
+                        },
+                    );
+                    let base_h = prediction_header(&modes, transform::TILE_BITS, true);
+                    let base_est = estimate + bit_bytes(&base_h);
+                    let (best_g_h, best_g_r) = if e3.0 <= e4.0 && e3.0 < base_est {
+                        (e3.1, e3.2)
+                    } else if e4.0 < base_est {
+                        (e4.1, e4.2)
+                    } else {
+                        (base_h, residuals)
+                    };
+                    let (cand_green, cand_raw) = par_join(
+                        || finish_with_color(best_g_h, &best_g_r, ImageKind::PhotoResiduals),
+                        || finish_with_color(raw_pred.0, &raw_pred.1, ImageKind::PhotoResiduals),
+                    );
+                    consider(&mut best, &mut runner_up, cand_green);
+                    consider(&mut best, &mut runner_up, cand_raw);
+                } else {
+                    let candidate = finish_with_color(
                         prediction_header(&modes, transform::TILE_BITS, true),
                         &residuals,
-                        width,
                         ImageKind::PhotoResiduals,
-                    ),
-                };
-                if candidate.byte_len() < best.byte_len() {
-                    best = candidate;
+                    );
+                    consider(&mut best, &mut runner_up, candidate);
                 }
             }
             PredResult::Other {
@@ -529,42 +626,51 @@ fn encode_bitstream(
                 raw,
                 refine_mixed,
             } => {
-                if ordinary.byte_len() < best.byte_len() {
-                    best = ordinary;
-                }
+                consider(&mut best, &mut runner_up, ordinary);
                 if let Some(runs) = runs {
-                    if runs.byte_len() < best.byte_len() {
-                        best = runs;
-                    }
+                    consider(&mut best, &mut runner_up, runs);
                 }
                 if let Some(raw) = raw {
-                    best = best.smaller(raw);
+                    consider(&mut best, &mut runner_up, raw);
                 }
                 // Mixed rasters are large and gain little from the slower
                 // selection. Elsewhere try it when the basic predictors came
                 // close to the best stream.
                 if !mixed && !uniform && predicted_len <= best.byte_len() * 108 / 100 {
-                    let (modes, residuals) = transform::predict_entropy(
-                        &green,
-                        width,
-                        height,
-                        ENTROPY_TILE_BITS,
-                        alpha,
+                    let (e3, e4) = par_join(
+                        || {
+                            let (m, r) =
+                                transform::predict_entropy(&green, width, height, 3, alpha);
+                            let h = prediction_header(&m, 3, true);
+                            let est = transform::literal_estimate(&r, width)
+                                + (h.output.len() * 8 + usize::from(h.bits)) as f64 / 8.0;
+                            (est, h, r)
+                        },
+                        || {
+                            let (m, r) =
+                                transform::predict_entropy(&green, width, height, 4, alpha);
+                            let h = prediction_header(&m, 4, true);
+                            let est = transform::literal_estimate(&r, width)
+                                + (h.output.len() * 8 + usize::from(h.bits)) as f64 / 8.0;
+                            (est, h, r)
+                        },
                     );
-                    let bits = prediction_header(&modes, ENTROPY_TILE_BITS, true);
+                    let (_, bits, residuals) = if e3.0 <= e4.0 { e3 } else { e4 };
                     let entropy_kind = if alpha {
                         ImageKind::Pixels
                     } else {
                         ImageKind::OpaqueResiduals
                     };
-                    let candidate = finish(bits, &residuals, width, entropy_kind);
-                    if candidate.byte_len() < best.byte_len() {
-                        best = candidate;
-                    }
+                    let candidate = if count >= 4096 {
+                        finish_with_color(bits, &residuals, entropy_kind)
+                    } else {
+                        finish(bits, &residuals, width, entropy_kind)
+                    };
+                    consider(&mut best, &mut runner_up, candidate);
                 }
                 if let Some((refine_green, refine_pixels)) = refine_mixed {
-                    best = best.smaller(refine_green);
-                    best = best.smaller(refine_pixels);
+                    consider(&mut best, &mut runner_up, refine_green);
+                    consider(&mut best, &mut runner_up, refine_pixels);
                 }
             }
         }
@@ -572,10 +678,39 @@ fn encode_bitstream(
         // skip it once prediction has clearly beaten the green stream.
         if best.byte_len() * 5 > green_len * 4 {
             let candidate = finish(header(), &pixels, width, ImageKind::Pixels);
-            if candidate.byte_len() < best.byte_len() {
-                best = candidate;
-            }
+            consider(&mut best, &mut runner_up, candidate);
         }
+
+        let refine_second = runner_up.filter(|r| {
+            count <= 1024 * 1024 && r.byte_len() <= best.byte_len() * 102 / 100
+        });
+        let Choice {
+            stream,
+            header,
+            data,
+            stride,
+            kind,
+        } = best;
+        let refined = if let Some(second) = refine_second {
+            let (a, b) = par_join(
+                || stream::refine_final(header, &data, stride, kind, stream),
+                || {
+                    stream::refine_final(
+                        second.header,
+                        &second.data,
+                        second.stride,
+                        second.kind,
+                        second.stream,
+                    )
+                },
+            );
+            a.smaller(b)
+        } else {
+            stream::refine_final(header, &data, stride, kind, stream)
+        };
+        let mut out = refined.write();
+        out.align();
+        return Ok(out.output);
     }
 
     let Choice {

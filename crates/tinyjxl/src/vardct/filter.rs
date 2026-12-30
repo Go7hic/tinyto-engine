@@ -125,10 +125,15 @@ pub(super) fn prefilter(
     if amount == 0 {
         return samples;
     }
-    let scale = f32::from(amount) * 0.01;
+    let iterations = if amount >= 90 { 8 } else { 3 };
+    let scale = if amount == 100 {
+        1.15
+    } else {
+        f32::from(amount) * 0.01
+    };
     let reference = samples.clone();
     let mut next = vec![[0.0; 3]; samples.len()];
-    for _ in 0..3 {
+    for _ in 0..iterations {
         let process_row = |y: usize, out: &mut [[f32; 3]]| {
             let above = &samples[y.saturating_sub(1) * width..][..width];
             let middle = &samples[y * width..][..width];

@@ -12,25 +12,43 @@ use tokens::PackedTokens;
 
 pub(super) const RESIDUAL_VALUES: usize = 2048;
 const ALPHABET: usize = 64;
-const MIN_TRAINED_PIXELS: usize = 64_000;
-const DENSE_RESIDUALS: f64 = 6.0;
+const MIN_TRAINED_PIXELS: usize = 16_384;
 
-fn compact_rgb(image: &Image<'_>) -> bool {
-    image.channels == 3
-        && image.width.max(image.height) <= 2 * GROUP
-        && image.width * image.height >= 128_000
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Transform {
     YCoCg,
     Green,
     Rgb,
-    GreenAverage,
-    RedAverage,
+    Rct(u8),
 }
 
+const CANDIDATE_RCTS: [Transform; 14] = [
+    Transform::YCoCg,
+    Transform::Green,       // RCT 10: G, B-G, R-G
+    Transform::Rct(31),     // G, R-G, B-G
+    Transform::Rct(12),     // G, B-(R+G)/2, R-G (GreenAverage)
+    Transform::Rct(33),     // G, R-(G+B)/2, B-G
+    Transform::Rct(26),     // R, B-(R+G)/2, G-R (RedAverage)
+    Transform::Rct(5),      // R, G-(R+B)/2, B-R
+    Transform::Rct(19),     // B, R-(B+G)/2, G-B
+    Transform::Rct(40),     // B, G-(B+R)/2, R-B
+    Transform::Rct(3),      // R, G-R, B-R
+    Transform::Rct(24),     // R, B-R, G-R
+    Transform::Rct(17),     // B, R-B, G-B
+    Transform::Rct(38),     // B, G-B, R-B
+    Transform::Rgb,         // RCT 0: R, G, B
+];
+
 impl Transform {
+    pub(super) fn rct_code(self) -> u8 {
+        match self {
+            Self::YCoCg => 6,
+            Self::Green => 10,
+            Self::Rgb => 0,
+            Self::Rct(code) => code,
+        }
+    }
+
     pub(super) fn samples(self, pixel: &[u8]) -> [i16; 4] {
         let (r, g, b) = (
             i16::from(pixel[0]),
@@ -47,18 +65,49 @@ impl Transform {
             }
             Self::Green => [g, b - g, r - g, alpha],
             Self::Rgb => [r, g, b, alpha],
-            Self::GreenAverage => [g, b - ((r + g) >> 1), r - g, alpha],
-            Self::RedAverage => [r, b - ((r + g) >> 1), g - r, alpha],
+            Self::Rct(kind) => {
+                const PERMUTATIONS: [[usize; 3]; 6] = [
+                    [0, 1, 2],
+                    [1, 2, 0],
+                    [2, 0, 1],
+                    [0, 2, 1],
+                    [1, 0, 2],
+                    [2, 1, 0],
+                ];
+                let rgb = [r, g, b];
+                let perm = PERMUTATIONS[(kind / 7) as usize];
+                let [p0, p1, p2] = [rgb[perm[0]], rgb[perm[1]], rgb[perm[2]]];
+                let lifting = kind % 7;
+                let [a, b, c] = if lifting == 6 {
+                    let co = p0 - p2;
+                    let mid = p2 + (co >> 1);
+                    let cg = p1 - mid;
+                    [mid + (cg >> 1), co, cg]
+                } else {
+                    let c = p2 - p0 * i16::from(lifting & 1);
+                    let b = p1
+                        - match lifting / 2 {
+                            1 => p0,
+                            2 => (p0 + p2) >> 1,
+                            _ => 0,
+                        };
+                    [p0, b, c]
+                };
+                [a, b, c, alpha]
+            }
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Predictor {
+    Left = 1,
     Top = 2,
     Average = 3,
+    Select = 4,
     Gradient = 5,
     Weighted = 6,
+    TopRight = 7,
     Average4 = 13,
 }
 
@@ -83,13 +132,22 @@ struct Neighbors {
 }
 
 impl Neighbors {
-    fn residual(self, predictor: Predictor) -> usize {
-        let prediction = match predictor {
+    fn predict(self, predictor: Predictor) -> i16 {
+        match predictor {
             Predictor::Weighted => unreachable!("weighted prediction needs row state"),
+            Predictor::Left => self.left,
             Predictor::Top => self.top,
             Predictor::Average => (self.left + self.top) / 2,
+            Predictor::Select => {
+                if self.top.abs_diff(self.diagonal) < self.left.abs_diff(self.diagonal) {
+                    self.left
+                } else {
+                    self.top
+                }
+            }
             Predictor::Gradient => (self.left + self.top - self.diagonal)
                 .clamp(self.left.min(self.top), self.left.max(self.top)),
+            Predictor::TopRight => self.top_right,
             Predictor::Average4 => {
                 ((6 * i32::from(self.top) - 2 * i32::from(self.top_top)
                     + 7 * i32::from(self.left)
@@ -99,8 +157,11 @@ impl Neighbors {
                     + 8)
                     / 16) as i16
             }
-        };
-        let delta = self.value - prediction;
+        }
+    }
+
+    fn residual(self, predictor: Predictor) -> usize {
+        let delta = self.value - self.predict(predictor);
         ((delta << 1) ^ (delta >> 15)) as usize
     }
 
@@ -345,12 +406,21 @@ impl Histogram {
         let mut best = None;
         for uint in [
             Uint(0, 0, 0),
+            Uint(1, 0, 0),
             Uint(2, 0, 0),
+            Uint(2, 0, 1),
+            Uint(3, 0, 0),
             Uint(3, 1, 0),
+            Uint(3, 2, 0),
+            Uint(4, 0, 0),
             Uint(4, 1, 0),
             Uint(4, 2, 0),
             Uint(4, 1, 2),
-            Uint(2, 0, 1),
+            Uint(5, 0, 0),
+            Uint(5, 1, 0),
+            Uint(5, 2, 0),
+            Uint(6, 0, 0),
+            Uint(6, 1, 0),
         ] {
             let mut coded = [0; SYMBOLS];
             coded[COPY..].copy_from_slice(copies);
@@ -558,7 +628,17 @@ pub(super) fn write_tree(fields: &[u16], out: &mut BitWriter) {
     separated.put(1, 1); // Prefix codes.
     let codes: [(Uint, Codes); 4] = std::array::from_fn(|context| {
         let mut best = None;
-        for uint in [Uint(0, 0, 0), Uint(2, 0, 1), Uint(4, 0, 0), Uint(4, 2, 0)] {
+        let has_nonzero = context != 3
+            || tokens
+                .iter()
+                .any(|&(kind, value)| kind == 3 && value != 0);
+        for uint in [
+            Uint(0, 0, 0),
+            Uint(2, 0, 1),
+            Uint(4, 0, 0),
+            Uint(4, 1, 0),
+            Uint(4, 2, 0),
+        ] {
             let mut counts = [0; ALPHABET];
             let mut extra = 0;
             for &(_, value) in tokens.iter().filter(|&&(kind, _)| kind == context) {
@@ -576,8 +656,8 @@ pub(super) fn write_tree(fields: &[u16], out: &mut BitWriter) {
             if best.as_ref().is_none_or(|(cost, _, _)| bits < *cost) {
                 best = Some((bits, uint, code));
             }
-            if context == 3 {
-                break; // Offsets and multipliers are fixed in these trees.
+            if !has_nonzero {
+                break;
             }
         }
         let (_, uint, code) = best.unwrap();
@@ -592,16 +672,65 @@ pub(super) fn write_tree(fields: &[u16], out: &mut BitWriter) {
     for (_, code) in &codes {
         code.header(&mut separated);
     }
-    for (context, value) in tokens {
+    for &(context, value) in &tokens {
         let (uint, code) = &codes[context];
         let (symbol, extra, width) = uint.token(usize::from(value));
         code.write(&mut separated, symbol);
         separated.put(extra, width);
     }
+    // Also try ANS coding for larger trees where skewed contexts save bits.
+    let ans_separated = if fields.len() >= 192
+        && tokens.iter().all(|&(_, v)| usize::from(v) < RESIDUAL_VALUES)
+    {
+        let mut ans_writer = out.clone();
+        ans_writer.put(0, 1); // No LZ77.
+        ans_writer.put(1, 1); // Simple context map.
+        ans_writer.put(2, 2);
+        for context in [0, 1, 2, 3, 3, 3] {
+            ans_writer.put(context, 2);
+        }
+        ans_writer.put(0, 1); // ANS coding.
+        ans_writer.put(3, 2); // 256-symbol ANS alphabets.
+        let mut per_ctx = vec![Vec::<u16>::new(); 4];
+        for &(context, value) in &tokens {
+            per_ctx[context].push(value);
+        }
+        let models: Vec<_> = per_ctx
+            .iter()
+            .map(|vals| {
+                if vals.is_empty() {
+                    Histogram::from_values(&[0])
+                } else {
+                    Histogram::from_values(vals)
+                }
+            })
+            .collect();
+        for model in &models {
+            model.uint.header(&mut ans_writer);
+        }
+        for model in &models {
+            model.ans.header(&mut ans_writer);
+        }
+        let mut encoder = ans::Encoder::new();
+        for &(context, value) in tokens.iter().rev() {
+            let model = &models[context];
+            let (symbol, extra, width) = model.uint.token(usize::from(value));
+            encoder.push(&model.ans, symbol, extra, width);
+        }
+        encoder.finish(&mut ans_writer);
+        Some(ans_writer)
+    } else {
+        None
+    };
     write_tree_shared(fields, out);
     let bits = |writer: &BitWriter| writer.output.len() * 8 + usize::from(writer.bits);
     if bits(&separated) < bits(out) {
         *out = separated;
+    }
+    if let Some(ans_writer) = ans_separated {
+        if bits(&ans_writer) < bits(out) {
+            *out = ans_writer;
+        }
     }
 }
 
@@ -647,27 +776,55 @@ pub(super) fn config(out: &mut BitWriter, map: &[usize], histograms: &[Histogram
                 out.put(0, bits);
             }
         } else {
-            let mut counts = vec![0; num.next_power_of_two()];
-            counts[0] = offset as u32;
+            let mut entries = Vec::with_capacity(map.len() + offset);
             for &index in map {
-                counts[index + offset] += 1;
-            }
-            let code = Codes::new(&counts);
-            out.put(0, 1); // No move-to-front transform.
-            out.put(0, 1); // No LZ77 in the context map.
-            out.put(1, 1); // Prefix code for map entries.
-            let exponent = 5.max(counts.len().ilog2()) as u16;
-            let parameter_bits = (exponent + 1).next_power_of_two().ilog2() as u8;
-            out.put(exponent, 4);
-            out.put(0, parameter_bits);
-            out.put(0, parameter_bits);
-            alphabet(out, code.alphabet());
-            code.header(out);
-            for &index in map {
-                code.write(out, index + offset);
+                entries.push(index + offset);
             }
             if copies {
-                code.write(out, 0);
+                entries.push(0);
+            }
+            let mut mtf_entries = Vec::with_capacity(entries.len());
+            let mut recent: [usize; 256] = std::array::from_fn(|i| i);
+            for &entry in &entries {
+                let pos = recent.iter().position(|&v| v == entry).unwrap();
+                recent.copy_within(..pos, 1);
+                recent[0] = entry;
+                mtf_entries.push(pos);
+            }
+            let encode_map = |use_mtf: bool, vals: &[usize], uint: Uint| {
+                let mut w = BitWriter::default();
+                w.put(u16::from(use_mtf), 1);
+                w.put(0, 1); // No LZ77 in the context map.
+                w.put(1, 1); // Prefix code for map entries.
+                uint.header(&mut w);
+                let mut counts = vec![0u32; num.next_power_of_two().max(64)];
+                for &v in vals {
+                    counts[uint.token(v).0] += 1;
+                }
+                let code = Codes::new(&counts);
+                alphabet(&mut w, code.alphabet());
+                code.header(&mut w);
+                for &v in vals {
+                    let (symbol, extra, width) = uint.token(v);
+                    code.write(&mut w, symbol);
+                    w.put(extra, width);
+                }
+                w
+            };
+            let direct_exp = 5.max(num.next_power_of_two().ilog2()) as u8;
+            let raw = encode_map(false, &entries, Uint(direct_exp, 0, 0));
+            let mtf_direct = encode_map(true, &mtf_entries, Uint(direct_exp, 0, 0));
+            let mtf_hybrid = encode_map(true, &mtf_entries, Uint(4, 1, 0));
+            let bit_len = |w: &BitWriter| w.output.len() * 8 + usize::from(w.bits);
+            let best = [raw, mtf_direct, mtf_hybrid]
+                .into_iter()
+                .min_by_key(bit_len)
+                .unwrap();
+            for byte in best.output {
+                out.put(u16::from(byte), 8);
+            }
+            if best.bits != 0 {
+                out.put(best.pending as u16, best.bits);
             }
         }
     }
@@ -1458,15 +1615,17 @@ fn fill_planes(
 fn write_header(out: &mut BitWriter, transform: Transform) {
     out.put(1, 1); // Global tree.
     out.put(1, 1); // Default weighted predictor parameters.
-    let (selector, offset, extra_bits) = match transform {
-        Transform::YCoCg => (0, 0, 0),
-        Transform::Green => (3, 0, 6),        // RCT 10
-        Transform::GreenAverage => (3, 2, 6), // RCT 12
-        Transform::RedAverage => (3, 16, 6),  // RCT 26
-        Transform::Rgb => {
-            out.put(0, 2); // No color transform.
-            return;
-        }
+    let code = transform.rct_code();
+    if code == 0 {
+        out.put(0, 2); // No color transform.
+        return;
+    }
+    let (selector, offset, extra_bits) = match code {
+        6 => (0, 0, 0),
+        1..=3 => (1, u16::from(code), 2),
+        2..=17 => (2, u16::from(code - 2), 4),
+        10..=41 => (3, u16::from(code - 10), 6),
+        _ => unreachable!(),
     };
     out.put(1, 2); // One transform.
     out.put(0, 2); // Reversible color transform.
@@ -1653,63 +1812,44 @@ fn first_ac_stream(image: &Image<'_>, group_size: usize) -> i16 {
 
 pub(super) fn encode(image: &Image<'_>) -> Vec<u8> {
     #[cfg(feature = "parallel")]
-    let ((ycocg, ycocg_cost), (green, green_cost)) = rayon::join(
-        || train(image, Transform::YCoCg),
-        || train(image, Transform::Green),
-    );
-    #[cfg(not(feature = "parallel"))]
-    let ((ycocg, ycocg_cost), (green, green_cost)) = (
-        train(image, Transform::YCoCg),
-        train(image, Transform::Green),
-    );
-    let mut transform = if green_cost < ycocg_cost {
-        Transform::Green
-    } else {
-        Transform::YCoCg
+    let mut ranked: Vec<_> = {
+        use rayon::prelude::*;
+        CANDIDATE_RCTS
+            .par_iter()
+            .map(|&t| {
+                let (m, c) = train(image, t);
+                (t, m, c)
+            })
+            .collect()
     };
+    #[cfg(not(feature = "parallel"))]
+    let mut ranked: Vec<_> = CANDIDATE_RCTS
+        .iter()
+        .map(|&t| {
+            let (m, c) = train(image, t);
+            (t, m, c)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let (mut transform, mut models, mut cost) = ranked[0].clone();
+    let runner_up = ranked
+        .iter()
+        .skip(1)
+        .find(|(t, _, c)| *t != transform && *c <= cost + 0.18)
+        .map(|(t, _, c)| (*t, *c));
     let mut size = group_size(image, transform);
     let mut training_patch = None;
     if size == 2 * GROUP {
         if let Some(small_group_transform) = layout::small_group_transform(image) {
             size = GROUP;
             training_patch = Some(layout::SMALL_PATCH);
-            transform = small_group_transform;
-        }
-    }
-    let (mut models, mut cost) = match transform {
-        Transform::Green => (green, green_cost),
-        Transform::YCoCg => (ycocg, ycocg_cost),
-        _ => unreachable!(),
-    };
-    let pixels = image.width * image.height;
-    let compact_rgb = compact_rgb(image);
-    if pixels >= 1_000_000 || compact_rgb {
-        // On sparse compact images sharp edges can dominate after full training.
-        // Dense compact images can accept a near tie to decorrelate blue.
-        let mut cost_limit = if compact_rgb {
-            cost + if cost >= DENSE_RESIDUALS { 0.05 } else { -0.05 }
-        } else {
-            cost
-        };
-        #[cfg(feature = "parallel")]
-        let extra_candidates = {
-            let (a, b) = rayon::join(
-                || train(image, Transform::GreenAverage),
-                || train(image, Transform::RedAverage),
-            );
-            [(Transform::GreenAverage, a), (Transform::RedAverage, b)]
-        };
-        #[cfg(not(feature = "parallel"))]
-        let extra_candidates = [
-            (Transform::GreenAverage, train(image, Transform::GreenAverage)),
-            (Transform::RedAverage, train(image, Transform::RedAverage)),
-        ];
-        for (candidate, (candidate_models, candidate_cost)) in extra_candidates {
-            if candidate_cost < cost_limit {
-                transform = candidate;
-                models = candidate_models;
-                cost = candidate_cost;
-                cost_limit = candidate_cost;
+            if small_group_transform != transform {
+                if let Some((_, m, c)) = ranked.iter().find(|(t, _, _)| *t == small_group_transform)
+                {
+                    transform = small_group_transform;
+                    models = m.clone();
+                    cost = *c;
+                }
             }
         }
     }
@@ -1756,17 +1896,78 @@ pub(super) fn encode(image: &Image<'_>) -> Vec<u8> {
             (region, models_for_band(band))
         };
         let wider_image = image.width.max(image.height) > 2 * GROUP;
-        let try_rgb = (size == GROUP || (size == 2 * GROUP && wider_image))
+        let try_rgb = transform != Transform::Rgb
+            && (size == GROUP || (size == 2 * GROUP && wider_image))
             && layout::rgb_candidate(image, transform);
-        if let Some(output) = context::try_encode(
-            image,
-            transform,
-            size,
-            training_patch,
-            reference,
-            try_rgb,
-            cost,
-        ) {
+        let second = runner_up.filter(|&(t, _)| !(try_rgb && t == Transform::Rgb));
+        let best_trained = if let Some((second_t, second_cost)) = second {
+            let second_size = group_size(image, second_t);
+            #[cfg(feature = "parallel")]
+            let (first_out, second_out) = rayon::join(
+                || {
+                    context::try_encode(
+                        image,
+                        transform,
+                        size,
+                        training_patch,
+                        &reference,
+                        try_rgb,
+                        cost,
+                    )
+                },
+                || {
+                    context::try_encode(
+                        image,
+                        second_t,
+                        second_size,
+                        None,
+                        &reference,
+                        false,
+                        second_cost,
+                    )
+                },
+            );
+            #[cfg(not(feature = "parallel"))]
+            let (first_out, second_out) = (
+                context::try_encode(
+                    image,
+                    transform,
+                    size,
+                    training_patch,
+                    &reference,
+                    try_rgb,
+                    cost,
+                ),
+                context::try_encode(
+                    image,
+                    second_t,
+                    second_size,
+                    None,
+                    &reference,
+                    false,
+                    second_cost,
+                ),
+            );
+            match (first_out, second_out) {
+                (Some(mut a), Some(b)) => {
+                    super::keep_smaller(&mut a, b);
+                    Some(a)
+                }
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }
+        } else {
+            context::try_encode(
+                image,
+                transform,
+                size,
+                training_patch,
+                reference,
+                try_rgb,
+                cost,
+            )
+        };
+        if let Some(output) = best_trained {
             return output;
         }
     }

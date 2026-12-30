@@ -20,7 +20,6 @@ pub(super) const BAND_COUNT: usize = 3;
 pub(super) const LUMA_FIRST: [usize; BAND_COUNT] = [1, 0, 2];
 pub(super) const DC_SCALE: [f32; BAND_COUNT] = [1.0 / 4096.0, 1.0 / 512.0, 1.0 / 256.0];
 pub(super) const GLOBAL_SCALE: u16 = 4096;
-pub(super) const CONTEXTS: usize = BAND_COUNT * (37 + 458);
 pub(super) const ORDER_COUNT: usize = 13;
 pub(super) const DEFAULT_COLOR_FACTOR: f32 = 84.0;
 
@@ -71,18 +70,18 @@ impl Default for VarDctOptions {
             precision: 42,
             chroma: [2, 2],
             dc_precision: 16,
-            prefilter: 0,
-            texture: 0,
+            prefilter: 100,
+            texture: -10,
             local_chroma: false,
             max_transform: 8,
             merge_tolerance: 70,
             large_precision: 100,
             reorder: true,
-            epf: 0,
-            sharpness: 5,
+            epf: 1,
+            sharpness: 4,
             smooth_dc: true,
-            spectral_bias: 0,
-            scale_percent: 100,
+            spectral_bias: 15,
+            scale_percent: 60,
             dc_chroma_percent: [100; 2],
             ac_chroma_percent: 100,
         }
@@ -340,7 +339,7 @@ impl PreparedVarDct {
                     }
                 }
                 let luma = &t_chunk[local_base + area..local_base + 2 * area];
-                a_chunk[local_i] = luma_block_activity(luma);
+                a_chunk[local_i] = luma_block_activity(luma, block.kind, &base_tables);
             }
             dc_out
         };
@@ -465,10 +464,18 @@ impl PreparedVarDct {
         let tables = Tables::new(frame_options, &matrices);
         let global_scale =
             ((u32::from(GLOBAL_SCALE) * u32::from(options.scale_percent) + 50) / 100) as u16;
-        let dc_precision = ((u32::from(options.dc_precision) * u32::from(GLOBAL_SCALE)
+        let base_dc = if options.dc_precision == 16 {
+            // Keep default DC precision >= 16 for low-bitrate PSNR, and scale up at high
+            // precision so DC quantization does not bottleneck high-quality encodes.
+            let eff_ac = f32::from(options.precision) * f32::from(options.scale_percent) * 0.01;
+            (12.0 + eff_ac * 0.45).round().clamp(16.0, 32.0) as u32
+        } else {
+            u32::from(options.dc_precision)
+        };
+        let dc_precision = ((base_dc * u32::from(GLOBAL_SCALE)
             + u32::from(global_scale) / 2)
             / u32::from(global_scale))
-        .max(1) as u8;
+        .clamp(1, 255) as u8;
         let multiplier = f32::from(global_scale) * (1.0 / 65_536.0);
         let dc_matrix = (options.dc_chroma_percent != [100; 2]).then(|| {
             let [x, b] = options.dc_chroma_percent;
@@ -478,7 +485,12 @@ impl PreparedVarDct {
         let dc_base = dc_matrix.map_or(DC_SCALE, |weights| weights.map(|v| from_half(v) / 128.0));
         let dc_weights = dc_base.map(|value| value / (multiplier * f32::from(dc_precision)));
 
-        let want_targets = tuning.dc_rate.iter().any(|&rate| rate > 0.0);
+        let dc_rate = if has_tuning {
+            tuning.dc_rate
+        } else {
+            [0.18, 0.18, 0.18]
+        };
+        let want_targets = dc_rate.iter().any(|&rate| rate > 0.0);
         let mut dc = vec![[0i16; 3]; grid.len()];
         let mut targets = want_targets.then(|| vec![[0.0f32; 3]; grid.len()]);
         for (at_grid, &avg) in self.dc_averages.iter().enumerate() {
@@ -505,7 +517,7 @@ impl PreparedVarDct {
                 (width, height),
                 (channels == 4).then_some(self.alpha_only.as_slice()),
                 dc_weights,
-                tuning.dc_rate,
+                dc_rate,
             );
         }
 
@@ -600,13 +612,105 @@ impl PreparedVarDct {
             quantize_chunk(s, e, chunk);
         }
 
+        let bc_layout = BlockContextLayout::from_blocks(&self.blocks);
+        let natural_order = Orders::natural(&tables);
         let group_count = grid.group_count();
+
+        // Pass 1: build initial AC models from scalar-quantized spectra to obtain
+        // accurate per-context ANS bit costs for Pass-2 RDOQ.
+        let extract_ac = |spec: &[i16], order: &Orders| -> Vec<Tokens> {
+            #[cfg(feature = "parallel")]
+            if group_count > 1 {
+                use rayon::prelude::*;
+                return (0..group_count)
+                    .into_par_iter()
+                    .map(|index| {
+                        ac_tokens(
+                            grid,
+                            index,
+                            &self.blocks,
+                            &self.locations,
+                            &self.offsets,
+                            spec,
+                            order,
+                            &bc_layout,
+                        )
+                    })
+                    .collect();
+            }
+            (0..group_count)
+                .map(|index| {
+                    ac_tokens(
+                        grid,
+                        index,
+                        &self.blocks,
+                        &self.locations,
+                        &self.offsets,
+                        spec,
+                        order,
+                        &bc_layout,
+                    )
+                })
+                .collect()
+        };
+
+        let p1_order = if options.reorder {
+            Orders::train(&tables, &self.blocks, &self.offsets, &spectra)
+        } else {
+            None
+        };
+        let rdoq_order = p1_order.as_ref().unwrap_or(&natural_order);
+        let p1_tokens = extract_ac(&spectra, rdoq_order);
+        let (p1_map, p1_models) = model::ac_models(&p1_tokens, bc_layout.ac_contexts());
+        let bit_costs = model::BitCosts::from_models(&p1_map, &p1_models);
+        drop(p1_tokens);
+
+        // Pass 2: RDOQ per group (closed-loop Y -> X/B, interior level refinement,
+        // and exact backward trailing-zero truncation along the active scan order).
+        let run_group_rdoq = |group: usize| -> Vec<(usize, Vec<i16>)> {
+            rdoq_group(
+                grid,
+                group,
+                tiles,
+                &self.blocks,
+                &self.locations,
+                &self.offsets,
+                &self.transforms,
+                &quant,
+                correlation,
+                multiplier,
+                &tables,
+                rdoq_order,
+                &bc_layout,
+                &bit_costs,
+            )
+        };
+        #[cfg(feature = "parallel")]
+        let rdoq_groups: Vec<Vec<(usize, Vec<i16>)>> = if group_count > 1 {
+            use rayon::prelude::*;
+            (0..group_count)
+                .into_par_iter()
+                .map(run_group_rdoq)
+                .collect()
+        } else {
+            (0..group_count).map(run_group_rdoq).collect()
+        };
+        #[cfg(not(feature = "parallel"))]
+        let rdoq_groups: Vec<Vec<(usize, Vec<i16>)>> =
+            (0..group_count).map(run_group_rdoq).collect();
+        for group_blocks in rdoq_groups {
+            for (block_idx, block_q) in group_blocks {
+                let base = 3 * self.offsets[block_idx];
+                spectra[base..base + block_q.len()].copy_from_slice(&block_q);
+            }
+        }
+
         let lf_count = grid.lf_group_count();
         let single_group = group_count == 1;
         let alpha = channels == 4;
         let mut low = Vec::with_capacity(lf_count);
         let mut metadata = Vec::with_capacity(lf_count);
-        let sharpness = if options.epf == 0 {
+        let base_sharpness = if options.epf == 0 {
             0
         } else {
             i16::from(options.sharpness)
@@ -631,7 +735,7 @@ impl PreparedVarDct {
                 y_to_x,
                 y_to_b,
                 (ids.len(), transforms_and_quant),
-                (region.width, vec![sharpness; region.len()]),
+                (region.width, vec![base_sharpness; region.len()]),
             ]);
         }
         let mut numeric_regions: Vec<&[photo::NumericPlanes]> = vec![&low, &metadata];
@@ -654,7 +758,14 @@ impl PreparedVarDct {
         write_frame_header(&mut frame_header, width, height, frame_options, alpha, self.placement);
 
         let mut base_global = BitWriter::default();
-        write_lf_global(&mut base_global, &numeric, global_scale, dc_precision, dc_matrix);
+        write_lf_global(
+            &mut base_global,
+            &numeric,
+            global_scale,
+            dc_precision,
+            dc_matrix,
+            &bc_layout,
+        );
         if alpha && single_group {
             numeric.write(&mut base_global, 0, 0);
         } else if alpha {
@@ -716,53 +827,11 @@ impl PreparedVarDct {
         };
 
         let encode_ac_variant = |order: &Orders| -> (usize, Vec<Vec<u8>>) {
-            #[cfg(feature = "parallel")]
-            let ac: Vec<Tokens> = if group_count > 1 {
-                use rayon::prelude::*;
-                (0..group_count)
-                    .into_par_iter()
-                    .map(|index| {
-                        ac_tokens(
-                            grid,
-                            index,
-                            &self.blocks,
-                            &self.locations,
-                            &self.offsets,
-                            &spectra,
-                            order,
-                        )
-                    })
-                    .collect()
-            } else {
-                vec![ac_tokens(
-                    grid,
-                    0,
-                    &self.blocks,
-                    &self.locations,
-                    &self.offsets,
-                    &spectra,
-                    order,
-                )]
-            };
-            #[cfg(not(feature = "parallel"))]
-            let ac: Vec<Tokens> = (0..group_count)
-                .map(|index| {
-                    ac_tokens(
-                        grid,
-                        index,
-                        &self.blocks,
-                        &self.locations,
-                        &self.offsets,
-                        &spectra,
-                        order,
-                    )
-                })
-                .collect();
-
-            let (map, models) = model::ac_models(&ac);
+            let ac = extract_ac(&spectra, order);
+            let (map, models) = model::ac_models(&ac, bc_layout.ac_contexts());
             if single_group {
                 let mut global = base_global.clone();
-                matrices.write(&mut global, has_tuning.then_some(self.blocks.as_slice()));
+                matrices.write(&mut global, Some(self.blocks.as_slice()));
                 global.put(0, ceil_log2(group_count)); // One histogram set.
                 order.write(&mut global, &tables);
                 photo::config(&mut global, &map, &models, false);
@@ -775,7 +844,7 @@ impl PreparedVarDct {
                 (total_len, vec![global.output])
             } else {
                 let mut hf = BitWriter::default();
-                matrices.write(&mut hf, has_tuning.then_some(self.blocks.as_slice()));
+                matrices.write(&mut hf, Some(self.blocks.as_slice()));
                 hf.put(0, ceil_log2(group_count)); // One histogram set.
                 order.write(&mut hf, &tables);
                 photo::config(&mut hf, &map, &models, false);
@@ -821,7 +890,6 @@ impl PreparedVarDct {
             }
         };
 
-        let natural_order = Orders::natural(&tables);
         let trained_order = if options.reorder {
             Orders::train(&tables, &self.blocks, &self.offsets, &spectra)
         } else {
@@ -1111,9 +1179,14 @@ fn merge_score(
 }
 
 #[inline]
-fn luma_block_activity(luma: &[f32]) -> f32 {
-    let energy: f32 = luma[1..].iter().map(|&value| value * value).sum();
-    (6.0 * energy.sqrt() / (luma[0].max(0.0) + 0.20)).min(1.3)
+fn luma_block_activity(luma: &[f32], kind: Kind, tables: &Tables) -> f32 {
+    let low = kind.cells().pow(2);
+    let energy: f32 = tables.order(kind)[low..]
+        .iter()
+        .map(|&k| luma[k] * luma[k])
+        .sum::<f32>()
+        / low as f32;
+    (((energy + 0.0003) / 0.0003).ln() * 0.20).clamp(0.0, 1.3)
 }
 
 #[inline]
@@ -1124,9 +1197,19 @@ fn block_precision_from_activity(activity: f32, kind: Kind, options: VarDctOptio
     } else {
         f32::from(options.large_precision) * 0.01
     };
-    (f32::from(options.precision) * size_scale * (1.0 + bias))
+    let raw = (f32::from(options.precision) * size_scale * (1.0 + bias))
         .round()
-        .clamp(1.0, 256.0) as u16
+        .clamp(1.0, 256.0) as u16;
+    if options.texture == 0 {
+        return raw;
+    }
+    // Quantize per-block precision to coarse steps so Modular coding of metadata[2] stays compact.
+    let step = (options.precision / 8).clamp(1, 8);
+    if step <= 1 {
+        raw
+    } else {
+        (((raw + step / 2) / step) * step).clamp(1, 256)
+    }
 }
 
 fn chroma_map(
@@ -1195,12 +1278,309 @@ fn chroma_map(
     correlations
 }
 
+struct BlockContextLayout {
+    count: usize,
+    ctx: [[usize; 3]; BAND_COUNT],
+}
+
+impl BlockContextLayout {
+    fn from_blocks(blocks: &[Block]) -> Self {
+        let mut used = [false; 3];
+        for block in blocks {
+            used[block.kind as usize] = true;
+        }
+        let kind_count = used.iter().filter(|&&u| u).count();
+        if kind_count <= 1 {
+            return Self {
+                count: BAND_COUNT,
+                ctx: [[0; 3], [1; 3], [2; 3]],
+            };
+        }
+        let mut ctx = [[0; 3]; BAND_COUNT];
+        let mut next = 0usize;
+        // Luma (class 0) gets a dedicated block context for each transform size.
+        for k in 0..3 {
+            if used[k] {
+                ctx[0][k] = next;
+                next += 1;
+            }
+        }
+        // Chroma (classes 1 and 2) separate DCT8 from larger DCT16/DCT32 blocks.
+        for class in 1..BAND_COUNT {
+            if used[0] {
+                ctx[class][0] = next;
+                next += 1;
+            }
+            if used[1] || used[2] {
+                let id = next;
+                next += 1;
+                if used[1] {
+                    ctx[class][1] = id;
+                }
+                if used[2] {
+                    ctx[class][2] = id;
+                }
+            }
+        }
+        debug_assert!(next <= 8);
+        Self { count: next, ctx }
+    }
+
+    #[inline]
+    fn at(&self, class: usize, kind: Kind) -> usize {
+        self.ctx[class][kind as usize]
+    }
+
+    #[inline]
+    fn ac_contexts(&self) -> usize {
+        self.count * (37 + 458)
+    }
+
+    fn write(&self, out: &mut BitWriter) {
+        out.put(0, 1); // Explicit block context map.
+        out.put(0, 16); // No DC or raw quantization thresholds.
+        out.put(1, 1); // Simple context map (count <= 8).
+        let bits = (self.count - 1).ilog2() as u8 + 1;
+        out.put(u16::from(bits), 2);
+        for class in 0..BAND_COUNT {
+            for order in 0..ORDER_COUNT {
+                let entry = match order {
+                    0 => self.ctx[class][0],
+                    2 => self.ctx[class][1],
+                    3 => self.ctx[class][2],
+                    _ => 0,
+                };
+                out.put(entry as u16, bits);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rdoq_group(
+    grid: Grid,
+    group: usize,
+    tiles: (usize, usize),
+    blocks: &[Block],
+    locations: &[usize],
+    offsets: &[usize],
+    transforms: &[f32],
+    quant: &[u16],
+    correlation: &[[i16; 2]],
+    multiplier: f32,
+    tables: &Tables,
+    order: &Orders,
+    bc_layout: &BlockContextLayout,
+    bit_costs: &model::BitCosts,
+) -> Vec<(usize, Vec<i16>)> {
+    let region = grid.group(group);
+    let mut nonzeros = vec![[0; BAND_COUNT]; region.width * region.height];
+    let mut out = Vec::new();
+    let mut raw = [0.0f32; 1024];
+    let mut q_scan = [0i16; 1024];
+    let mut nz_pos = Vec::with_capacity(1024);
+
+    for by in 0..region.height {
+        for bx in 0..region.width {
+            let (ax, ay) = (region.x + bx, region.y + by);
+            let block_idx = locations[ay * grid.width + ax];
+            let block = blocks[block_idx];
+            if block.x != ax || block.y != ay {
+                continue;
+            }
+            let kind = block.kind;
+            let side = kind.side();
+            let cells = kind.cells();
+            let low = cells * cells;
+            let area = side * side;
+            let tile = (block.y / 8) * tiles.0 + block.x / 8;
+            let color = correlation[tile];
+            let from_y = [
+                f32::from(color[0]) / DEFAULT_COLOR_FACTOR,
+                0.0,
+                1.0 + f32::from(color[1]) / DEFAULT_COLOR_FACTOR,
+            ];
+            let ac_scale = multiplier * f32::from(quant[block_idx]);
+            let weights = tables.weights(kind);
+            let t_base = 3 * offsets[block_idx];
+            let mut block_q = vec![0i16; 3 * area];
+
+            for (class, channel) in LUMA_FIRST.into_iter().enumerate() {
+                let scan = order.order(kind, channel);
+                let w_c = &weights[channel];
+                let w1 = &weights[1];
+                let t_c = &transforms[t_base + channel * area..t_base + (channel + 1) * area];
+                let bc = bc_layout.at(class, kind);
+                let prediction = predict_count(&nonzeros, region.width, bx, by, channel);
+                let count_ctx = count_context(bc_layout.count, bc, prediction);
+                let lambda = [0.062f32, 0.044, 0.062][channel];
+                let init_thresh = [0.58f32, 0.53, 0.58][channel];
+
+                // Compute scaled raw coefficients and initial candidates.
+                let mut nz = 0usize;
+                for pos in low..area {
+                    let at = scan[pos];
+                    let val = if channel == 1 {
+                        t_c[at] * (w_c[at] * ac_scale)
+                    } else {
+                        let y_q = block_q[area + at];
+                        let y_rec = if y_q == 0 {
+                            0.0
+                        } else {
+                            dequantize(y_q, 1) / (w1[at] * ac_scale)
+                        };
+                        (t_c[at] - y_rec * from_y[channel]) * (w_c[at] * ac_scale)
+                    };
+                    raw[pos] = val;
+                    let mag = val.abs();
+                    let q = if mag < init_thresh {
+                        0
+                    } else {
+                        (mag.round().clamp(1.0, 32767.0) * val.signum()) as i16
+                    };
+                    q_scan[pos] = q;
+                    nz += usize::from(q != 0);
+                }
+
+                // Step 1: full RDOQ interior level refinement (including |q| >= 2 on all channels
+                // and exact next-token prev-flag delta when dropping interior ±1s).
+                if nz > 0 {
+                    let mut left = nz;
+                    let mut prev = usize::from(left <= area / 16);
+                    for pos in low..area {
+                        if left == 0 {
+                            break;
+                        }
+                        let q = q_scan[pos];
+                        if q != 0 {
+                            let ac_ctx = ac_context(bc_layout.count, bc, pos, left, prev, low);
+                            let r = raw[pos];
+                            let cur_err = dequantize(q, channel) - r;
+                            let cur_cost = cur_err * cur_err
+                                + lambda * bit_costs.token_bits(ac_ctx, pack_signed(q));
+                            if q.abs() >= 2 {
+                                let alt = q - q.signum();
+                                let alt_err = dequantize(alt, channel) - r;
+                                let alt_cost = alt_err * alt_err
+                                    + lambda * bit_costs.token_bits(ac_ctx, pack_signed(alt));
+                                if alt_cost < cur_cost {
+                                    q_scan[pos] = alt;
+                                }
+                                prev = 1;
+                                left -= 1;
+                            } else if left > 1 {
+                                let next_delta = if pos + 1 < area {
+                                    let next_tok = pack_signed(q_scan[pos + 1]);
+                                    let ctx_keep =
+                                        ac_context(bc_layout.count, bc, pos + 1, left - 1, 1, low);
+                                    let ctx_drop =
+                                        ac_context(bc_layout.count, bc, pos + 1, left - 1, 0, low);
+                                    bit_costs.token_bits(ctx_drop, next_tok)
+                                        - bit_costs.token_bits(ctx_keep, next_tok)
+                                } else {
+                                    0.0
+                                };
+                                let zero_cost = r * r
+                                    + lambda
+                                        * (bit_costs.token_bits(ac_ctx, 0)
+                                            + next_delta
+                                            + bit_costs.token_bits(count_ctx, (nz - 1) as u16)
+                                            - bit_costs.token_bits(count_ctx, nz as u16));
+                                if zero_cost < cur_cost {
+                                    q_scan[pos] = 0;
+                                    nz -= 1;
+                                    left -= 1;
+                                    prev = 0;
+                                } else {
+                                    prev = 1;
+                                    left -= 1;
+                                }
+                            } else {
+                                prev = 1;
+                                left -= 1;
+                            }
+                        } else {
+                            prev = 0;
+                        }
+                    }
+                }
+
+                // Step 2: exact backward trailing-zero truncation.
+                if nz > 0 {
+                    nz_pos.clear();
+                    for pos in low..area {
+                        if q_scan[pos] != 0 {
+                            nz_pos.push(pos);
+                        }
+                    }
+                    let mut cum_delta = 0.0f32;
+                    let mut best_delta = 0.0f32;
+                    let mut best_drop = 0usize;
+                    for drop in 1..=nz {
+                        let m = nz - drop + 1;
+                        let pos_last = nz_pos[m - 1];
+                        let prev_nz = if m > 1 { nz_pos[m - 2] } else { low - 1 };
+                        let r = raw[pos_last];
+                        let err = dequantize(q_scan[pos_last], channel) - r;
+                        let delta_d = r * r - err * err;
+
+                        let mut saved_bits = bit_costs.token_bits(count_ctx, m as u16)
+                            - bit_costs.token_bits(count_ctx, (m - 1) as u16);
+                        let start_prev = usize::from(prev_nz >= low || m <= area / 16);
+                        for z in (prev_nz + 1)..pos_last {
+                            let p_flag = if z == prev_nz + 1 { start_prev } else { 0 };
+                            let ctx = ac_context(bc_layout.count, bc, z, 1, p_flag, low);
+                            saved_bits += bit_costs.token_bits(ctx, 0);
+                        }
+                        let p_last = if pos_last == prev_nz + 1 {
+                            start_prev
+                        } else {
+                            0
+                        };
+                        let last_ctx = ac_context(bc_layout.count, bc, pos_last, 1, p_last, low);
+                        saved_bits += bit_costs.token_bits(last_ctx, pack_signed(q_scan[pos_last]));
+
+                        cum_delta += delta_d - lambda * saved_bits;
+                        if cum_delta < best_delta {
+                            best_delta = cum_delta;
+                            best_drop = drop;
+                        }
+                    }
+                    if best_drop > 0 {
+                        for &pos in &nz_pos[nz - best_drop..] {
+                            q_scan[pos] = 0;
+                        }
+                        nz -= best_drop;
+                    }
+                }
+
+                store_count(
+                    &mut nonzeros,
+                    region.width,
+                    bx,
+                    by,
+                    (cells, cells),
+                    channel,
+                    nz,
+                );
+                let dst = &mut block_q[channel * area..(channel + 1) * area];
+                for pos in low..area {
+                    dst[scan[pos]] = q_scan[pos];
+                }
+            }
+            out.push((block_idx, block_q));
+        }
+    }
+    out
+}
+
 fn write_lf_global(
     out: &mut BitWriter,
     numeric: &photo::NumericCoding,
     global_scale: u16,
     dc_precision: u8,
     dc_matrix: Option<[u16; BAND_COUNT]>,
+    bc_layout: &BlockContextLayout,
 ) {
     out.put(u16::from(dc_matrix.is_none()), 1);
     if let Some(matrix) = dc_matrix {
@@ -1221,15 +1601,7 @@ fn write_lf_global(
             if selector == 1 { 5 } else { 8 },
         );
     }
-    out.put(0, 1); // Explicit block context map.
-    out.put(0, 16); // No DC or raw quantization thresholds.
-    out.put(1, 1);
-    out.put(2, 2); // Two bits per entry.
-    for c in 0..BAND_COUNT {
-        for _ in 0..ORDER_COUNT {
-            out.put(c as u16, 2);
-        }
-    }
+    bc_layout.write(out);
     out.put(1, 1); // Default chroma-from-luma correlations.
     out.put(1, 1); // Global Modular tree for DC and side information.
     numeric.header(out);
@@ -1243,6 +1615,7 @@ fn ac_tokens(
     offsets: &[usize],
     spectra: &[i16],
     orders: &Orders,
+    bc_layout: &BlockContextLayout,
 ) -> Tokens {
     let region = grid.group(group);
     let mut tokens = Vec::new();
@@ -1259,7 +1632,8 @@ fn ac_tokens(
             let low = cells * cells;
             let area = block.kind.side().pow(2);
             let base = 3 * offsets[index];
-            for (context, channel) in LUMA_FIRST.into_iter().enumerate() {
+            for (class, channel) in LUMA_FIRST.into_iter().enumerate() {
+                let block_ctx = bc_layout.at(class, block.kind);
                 let coeffs = &spectra[base + channel * area..base + (channel + 1) * area];
                 let scan = orders.order(block.kind, channel);
                 let mut left = coeffs.iter().filter(|&&coeff| coeff != 0).count();
@@ -1273,7 +1647,10 @@ fn ac_tokens(
                     channel,
                     left,
                 );
-                tokens.push((count_context(BAND_COUNT, context, prediction), left as u16));
+                tokens.push((
+                    count_context(bc_layout.count, block_ctx, prediction),
+                    left as u16,
+                ));
                 let mut previous = usize::from(left <= scan.len() / 16);
                 for (k, &at) in scan.iter().enumerate().skip(low) {
                     if left == 0 {
@@ -1281,7 +1658,7 @@ fn ac_tokens(
                     }
                     let coeff = coeffs[at];
                     tokens.push((
-                        ac_context(BAND_COUNT, context, k, left, previous, low),
+                        ac_context(bc_layout.count, block_ctx, k, left, previous, low),
                         pack_signed(coeff),
                     ));
                     previous = usize::from(coeff != 0);
@@ -1387,7 +1764,7 @@ fn quantize(value: f32, channel: usize) -> i16 {
     if magnitude < threshold {
         return 0;
     }
-    (magnitude.round().clamp(1.0, 1023.0) * value.signum()) as i16
+    (magnitude.round().clamp(1.0, 32767.0) * value.signum()) as i16
 }
 
 pub(super) fn dequantize(coeff: i16, channel: usize) -> f32 {

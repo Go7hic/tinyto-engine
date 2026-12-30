@@ -418,10 +418,11 @@ fn predict_entropy_inner<const OPAQUE: bool>(
     height: usize,
     tile_bits: u8,
 ) -> (Vec<u32>, Vec<u32>) {
-    if tile_bits == 3 {
-        return predict_entropy_fixed::<OPAQUE, 8, 64>(pixels, width, height);
+    match tile_bits {
+        3 => predict_entropy_fixed::<OPAQUE, 8, 64>(pixels, width, height),
+        4 => predict_entropy_fixed::<OPAQUE, 16, 256>(pixels, width, height),
+        _ => predict_entropy_dynamic::<OPAQUE>(pixels, width, height, tile_bits),
     }
-    predict_entropy_dynamic::<OPAQUE>(pixels, width, height, tile_bits)
 }
 
 fn predict_entropy_fixed<const OPAQUE: bool, const TILE: usize, const AREA: usize>(
@@ -430,17 +431,17 @@ fn predict_entropy_fixed<const OPAQUE: bool, const TILE: usize, const AREA: usiz
     height: usize,
 ) -> (Vec<u32>, Vec<u32>) {
     const NEIGHBOR_BONUS: f32 = 15.0;
-    const RESCORED: usize = 4;
+    const RESCORED: usize = 8;
     let channels = if OPAQUE { 3 } else { 4 };
     let columns = width.div_ceil(TILE);
     let rows = height.div_ceil(TILE);
     let bonus = *entropy_bonus_table();
-    let slog_small = slog_f32_table();
+    let slog = crate::slog_f64_table();
     let neg_log = neg_log_table();
     let mut counts = [[0u32; 256]; 4];
     let mut prices = [bonus; 4];
     let mut counts_tile = [[0u32; 256]; 4];
-    let mut modes = Vec::with_capacity(columns * rows);
+    let mut modes: Vec<u32> = Vec::with_capacity(columns * rows);
     let mut residuals = vec![0u32; pixels.len()];
     let mut scratch = [[0u32; AREA]; 14];
 
@@ -546,24 +547,39 @@ fn predict_entropy_fixed<const OPAQUE: bool, const TILE: usize, const AREA: usiz
                 (cost, mode)
             });
             ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            let mut best = (f32::INFINITY, 0u8);
-            for &(mut cost, mode) in &ranked[..RESCORED] {
+            let mut best = (f64::INFINITY, 0u8);
+            for &(_, mode) in &ranked[..RESCORED] {
                 let tile_residuals = &scratch[usize::from(mode)][..size];
+                let mut bonus_sum = 0.0f64;
                 for &residual in tile_residuals {
                     let [b, g, r, a] = residual.to_le_bytes();
                     counts_tile[0][usize::from(b)] += 1;
                     counts_tile[1][usize::from(g)] += 1;
                     counts_tile[2][usize::from(r)] += 1;
+                    bonus_sum += f64::from(bonus[usize::from(b)])
+                        + f64::from(bonus[usize::from(g)])
+                        + f64::from(bonus[usize::from(r)]);
                     if !OPAQUE {
                         counts_tile[3][usize::from(a)] += 1;
+                        bonus_sum += f64::from(bonus[usize::from(a)]);
                     }
                 }
+                let mut cost = bonus_sum;
+                if left_mode == Some(mode) {
+                    cost -= f64::from(NEIGHBOR_BONUS);
+                }
+                if top_mode == Some(mode) {
+                    cost -= f64::from(NEIGHBOR_BONUS);
+                }
+                // Exact marginal Shannon entropy delta: -sum(slog(G + T) - slog(G)).
                 for &residual in tile_residuals {
                     let bytes = residual.to_le_bytes();
                     for channel in 0..channels {
-                        let count = &mut counts_tile[channel][usize::from(bytes[channel])];
+                        let sym = usize::from(bytes[channel]);
+                        let count = &mut counts_tile[channel][sym];
                         if *count != 0 {
-                            cost -= slog_small[*count as usize];
+                            let g = counts[channel][sym];
+                            cost -= crate::slog_f64(slog, g + *count) - crate::slog_f64(slog, g);
                             *count = 0;
                         }
                     }
@@ -622,7 +638,7 @@ fn predict_entropy_dynamic<const OPAQUE: bool>(
     let mut counts = [[0u32; 256]; 4];
     let mut prices = [bonus; 4];
     let mut counts_tile = [[0u32; 256]; 4];
-    let mut modes = Vec::with_capacity(columns * rows);
+    let mut modes: Vec<u32> = Vec::with_capacity(columns * rows);
     let mut residuals = vec![0u32; pixels.len()];
     let mut scratch = vec![0u32; 14 * area];
     for ty in 0..rows {
@@ -794,6 +810,316 @@ pub(super) fn literal_estimate(residuals: &[u32], width: usize) -> f64 {
         / 8.0
 }
 
+#[inline(always)]
+fn color_delta(coefficient: i8, channel: u8) -> u8 {
+    ((i16::from(coefficient) * i16::from(channel as i8)) >> 5) as u8
+}
+
+/// VP8L Cross-Color Transform (Transform Type 1, RFC 9649 section 3.3).
+/// Per tile, optimizes `(green_to_red, green_to_blue, red_to_blue)` in `-128..=127`
+/// to minimize the marginal Shannon entropy of the transformed red and blue channels.
+pub(super) fn cross_color(
+    pixels: &[u32],
+    width: usize,
+    height: usize,
+    tile_bits: u8,
+) -> (Vec<u32>, Vec<u32>) {
+    const NEIGHBOR_BONUS_R: f64 = 10.0;
+    const NEIGHBOR_BONUS_B: f64 = 14.0;
+    const ZERO_BONUS_R: f64 = 3.0;
+    const ZERO_BONUS_B: f64 = 4.0;
+
+    let tile = 1usize << tile_bits;
+    let columns = width.div_ceil(tile);
+    let rows = height.div_ceil(tile);
+    let slog = crate::slog_f64_table();
+    let bonus = *entropy_bonus_table();
+
+    let mut acc_r = [0u32; 256];
+    let mut acc_b = [0u32; 256];
+    let mut tile_hist = [0u32; 256];
+    let mut touched = Vec::with_capacity(256);
+    let mut tile_bgr = Vec::with_capacity(tile * tile);
+    let mut modes: Vec<u32> = Vec::with_capacity(columns * rows);
+    let mut transformed = vec![0u32; pixels.len()];
+
+    let eval_red = |tile_bgr: &[(u8, u8, u8)],
+                    g2r: i8,
+                    acc_r: &[u32; 256],
+                    left_g2r: Option<i8>,
+                    top_g2r: Option<i8>,
+                    tile_hist: &mut [u32; 256],
+                    touched: &mut Vec<u8>|
+     -> f64 {
+        touched.clear();
+        let mut bonus_sum = 0.0f64;
+        for &(_, g, r) in tile_bgr {
+            let nr = r.wrapping_sub(color_delta(g2r, g));
+            let c = &mut tile_hist[usize::from(nr)];
+            if *c == 0 {
+                touched.push(nr);
+            }
+            *c += 1;
+            bonus_sum += f64::from(bonus[usize::from(nr)]);
+        }
+        let mut cost = bonus_sum;
+        for &sym in touched.iter() {
+            let idx = usize::from(sym);
+            let t = tile_hist[idx];
+            tile_hist[idx] = 0;
+            let g = acc_r[idx];
+            cost -= crate::slog_f64(slog, g + t) - crate::slog_f64(slog, g);
+        }
+        if g2r == 0 {
+            cost -= ZERO_BONUS_R;
+        }
+        if left_g2r == Some(g2r) {
+            cost -= NEIGHBOR_BONUS_R;
+        }
+        if top_g2r == Some(g2r) {
+            cost -= NEIGHBOR_BONUS_R;
+        }
+        cost
+    };
+
+    let eval_blue = |tile_bgr: &[(u8, u8, u8)],
+                     g2b: i8,
+                     r2b: i8,
+                     acc_b: &[u32; 256],
+                     left_b: Option<(i8, i8)>,
+                     top_b: Option<(i8, i8)>,
+                     tile_hist: &mut [u32; 256],
+                     touched: &mut Vec<u8>|
+     -> f64 {
+        touched.clear();
+        let mut bonus_sum = 0.0f64;
+        for &(b, g, r) in tile_bgr {
+            let nb = b
+                .wrapping_sub(color_delta(g2b, g))
+                .wrapping_sub(color_delta(r2b, r));
+            let c = &mut tile_hist[usize::from(nb)];
+            if *c == 0 {
+                touched.push(nb);
+            }
+            *c += 1;
+            bonus_sum += f64::from(bonus[usize::from(nb)]);
+        }
+        let mut cost = bonus_sum;
+        for &sym in touched.iter() {
+            let idx = usize::from(sym);
+            let t = tile_hist[idx];
+            tile_hist[idx] = 0;
+            let g = acc_b[idx];
+            cost -= crate::slog_f64(slog, g + t) - crate::slog_f64(slog, g);
+        }
+        if g2b == 0 && r2b == 0 {
+            cost -= ZERO_BONUS_B;
+        }
+        if left_b == Some((g2b, r2b)) {
+            cost -= NEIGHBOR_BONUS_B;
+        }
+        if top_b == Some((g2b, r2b)) {
+            cost -= NEIGHBOR_BONUS_B;
+        }
+        cost
+    };
+
+    // Pass 1 builds the global transformed histogram; Pass 2 re-optimizes every
+    // tile (especially top rows) against the full-image histogram.
+    for pass in 0..2 {
+        modes.clear();
+        let global_r = acc_r;
+        let global_b = acc_b;
+        let mut cur_r = if pass == 0 { [0u32; 256] } else { global_r };
+        let mut cur_b = if pass == 0 { [0u32; 256] } else { global_b };
+        let mut next_r = [0u32; 256];
+        let mut next_b = [0u32; 256];
+
+        for ty in 0..rows {
+            let y0 = ty * tile;
+            let y1 = (y0 + tile).min(height);
+            for tx in 0..columns {
+                let x0 = tx * tile;
+                let x1 = (x0 + tile).min(width);
+                tile_bgr.clear();
+                for y in y0..y1 {
+                    let row = &pixels[y * width + x0..y * width + x1];
+                    for &pixel in row {
+                        let [b, g, r, _] = pixel.to_le_bytes();
+                        tile_bgr.push((b, g, r));
+                    }
+                }
+                if pass == 1 {
+                    // Remove this tile's pass-0 contribution before rescoring.
+                    for y in y0..y1 {
+                        let row = &transformed[y * width + x0..y * width + x1];
+                        for &pixel in row {
+                            let [nb, _, nr, _] = pixel.to_le_bytes();
+                            cur_r[usize::from(nr)] = cur_r[usize::from(nr)].saturating_sub(1);
+                            cur_b[usize::from(nb)] = cur_b[usize::from(nb)].saturating_sub(1);
+                        }
+                    }
+                }
+                let left_mode = (tx > 0).then(|| modes[modes.len() - 1].to_le_bytes());
+                let top_mode = (ty > 0).then(|| modes[modes.len() - columns].to_le_bytes());
+                let left_g2r = left_mode.map(|m| m[0] as i8);
+                let top_g2r = top_mode.map(|m| m[0] as i8);
+                let left_b = left_mode.map(|m| (m[1] as i8, m[2] as i8));
+                let top_b = top_mode.map(|m| (m[1] as i8, m[2] as i8));
+
+                // 1. Optimize green_to_red (affects red only).
+                let mut best_g2r = 0i8;
+                let mut best_r_cost = eval_red(
+                    &tile_bgr,
+                    0,
+                    &cur_r,
+                    left_g2r,
+                    top_g2r,
+                    &mut tile_hist,
+                    &mut touched,
+                );
+                let mut try_g2r = |cand: i32, best_g2r: &mut i8, best_cost: &mut f64| {
+                    let c = cand.clamp(-128, 127) as i8;
+                    if c == *best_g2r {
+                        return;
+                    }
+                    let cost = eval_red(
+                        &tile_bgr,
+                        c,
+                        &cur_r,
+                        left_g2r,
+                        top_g2r,
+                        &mut tile_hist,
+                        &mut touched,
+                    );
+                    if cost < *best_cost {
+                        *best_cost = cost;
+                        *best_g2r = c;
+                    }
+                };
+                for &seed in &[32i32, -32, 16, -16, 48, -48, 64, -64, 96, -96] {
+                    try_g2r(seed, &mut best_g2r, &mut best_r_cost);
+                }
+                if let Some(l) = left_g2r {
+                    try_g2r(i32::from(l), &mut best_g2r, &mut best_r_cost);
+                }
+                if let Some(t) = top_g2r {
+                    try_g2r(i32::from(t), &mut best_g2r, &mut best_r_cost);
+                }
+                for step in [8i32, 4, 2, 1] {
+                    let center = i32::from(best_g2r);
+                    try_g2r(center - step, &mut best_g2r, &mut best_r_cost);
+                    try_g2r(center + step, &mut best_g2r, &mut best_r_cost);
+                }
+
+                // 2. Optimize (green_to_blue, red_to_blue) jointly (affects blue only).
+                let mut best_g2b = 0i8;
+                let mut best_r2b = 0i8;
+                let mut best_b_cost = eval_blue(
+                    &tile_bgr,
+                    0,
+                    0,
+                    &cur_b,
+                    left_b,
+                    top_b,
+                    &mut tile_hist,
+                    &mut touched,
+                );
+                let mut try_b =
+                    |cg: i32, cr: i32, best_g: &mut i8, best_r: &mut i8, best_cost: &mut f64| {
+                        let g = cg.clamp(-128, 127) as i8;
+                        let r = cr.clamp(-128, 127) as i8;
+                        if g == *best_g && r == *best_r {
+                            return;
+                        }
+                        let cost = eval_blue(
+                            &tile_bgr,
+                            g,
+                            r,
+                            &cur_b,
+                            left_b,
+                            top_b,
+                            &mut tile_hist,
+                            &mut touched,
+                        );
+                        if cost < *best_cost {
+                            *best_cost = cost;
+                            *best_g = g;
+                            *best_r = r;
+                        }
+                    };
+                for &g_seed in &[-64i32, -32, 0, 32, 64] {
+                    for &r_seed in &[-64i32, -32, 0, 32, 64] {
+                        try_b(g_seed, r_seed, &mut best_g2b, &mut best_r2b, &mut best_b_cost);
+                    }
+                }
+                if let Some((lg, lr)) = left_b {
+                    try_b(
+                        i32::from(lg),
+                        i32::from(lr),
+                        &mut best_g2b,
+                        &mut best_r2b,
+                        &mut best_b_cost,
+                    );
+                }
+                if let Some((tg, tr)) = top_b {
+                    try_b(
+                        i32::from(tg),
+                        i32::from(tr),
+                        &mut best_g2b,
+                        &mut best_r2b,
+                        &mut best_b_cost,
+                    );
+                }
+                for step in [16i32, 8, 4, 2, 1] {
+                    let cg = i32::from(best_g2b);
+                    let cr = i32::from(best_r2b);
+                    for dg in [-step, 0, step] {
+                        for dr in [-step, 0, step] {
+                            if dg != 0 || dr != 0 {
+                                try_b(
+                                    cg + dg,
+                                    cr + dr,
+                                    &mut best_g2b,
+                                    &mut best_r2b,
+                                    &mut best_b_cost,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                modes.push(u32::from_le_bytes([
+                    best_g2r as u8,
+                    best_g2b as u8,
+                    best_r2b as u8,
+                    255,
+                ]));
+                for y in y0..y1 {
+                    let row_off = y * width;
+                    for x in x0..x1 {
+                        let pixel = pixels[row_off + x];
+                        let [b, g, r, a] = pixel.to_le_bytes();
+                        let nr = r.wrapping_sub(color_delta(best_g2r, g));
+                        let nb = b
+                            .wrapping_sub(color_delta(best_g2b, g))
+                            .wrapping_sub(color_delta(best_r2b, r));
+                        cur_r[usize::from(nr)] += 1;
+                        cur_b[usize::from(nb)] += 1;
+                        next_r[usize::from(nr)] += 1;
+                        next_b[usize::from(nb)] += 1;
+                        transformed[row_off + x] = u32::from_le_bytes([nb, g, nr, a]);
+                    }
+                }
+            }
+        }
+        acc_r = next_r;
+        acc_b = next_b;
+    }
+
+    (modes, transformed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,6 +1144,42 @@ mod tests {
                 let expected =
                     u32::from_le_bytes(std::array::from_fn(|i| ab[i].wrapping_sub(bb[i])));
                 assert_eq!(subtract(a, b), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_color_roundtrips_bit_exact() {
+        let (width, height) = (73, 59);
+        let mut pixels = Vec::with_capacity(width * height);
+        let mut state = 0x1357_9bdfu32;
+        for y in 0..height {
+            for x in 0..width {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let g = ((x * 3 + y * 2) as i32 + ((state >> 26) as i32 - 32)) as u8;
+                let r = g.wrapping_mul(2).wrapping_add(((state >> 18) & 7) as u8);
+                let b = g
+                    .wrapping_add(r >> 1)
+                    .wrapping_add(((state >> 10) & 15) as u8);
+                let a = if (x + y) % 5 == 0 { 200 } else { 255 };
+                pixels.push(u32::from_le_bytes([b, g, r, a]));
+            }
+        }
+        for tile_bits in [4u8, 5u8] {
+            let (modes, transformed) = cross_color(&pixels, width, height, tile_bits);
+            let cols = width.div_ceil(1usize << tile_bits);
+            for (idx, (&orig, &enc)) in pixels.iter().zip(&transformed).enumerate() {
+                let (x, y) = (idx % width, idx / width);
+                let [g2r, g2b, r2b, a_tile] =
+                    modes[(y >> tile_bits) * cols + (x >> tile_bits)].to_le_bytes();
+                assert_eq!(a_tile, 255);
+                let [b, g, r, a] = enc.to_le_bytes();
+                let red = r.wrapping_add(color_delta(g2r as i8, g));
+                let blue = b
+                    .wrapping_add(color_delta(g2b as i8, g))
+                    .wrapping_add(color_delta(r2b as i8, red));
+                let restored = u32::from_le_bytes([blue, g, red, a]);
+                assert_eq!(restored, orig, "mismatch at ({x},{y}) tile_bits={tile_bits}");
             }
         }
     }

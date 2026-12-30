@@ -99,7 +99,7 @@ pub fn encode_lossless(
         .flatten();
     // Long copies win on ramps and repeated tiles, but photographs with flat areas can also
     // pass the copy probe, so the context model competes for every larger unindexed raster.
-    let mut output = if palette.is_none() && width * height >= 64_000 {
+    let mut output = if palette.is_none() && width * height >= 16_384 {
         let photo = photo::encode(&image);
         image
             .encode_below(None, false, false, photo.len())

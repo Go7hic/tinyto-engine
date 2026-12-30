@@ -13,7 +13,7 @@ pub(super) fn encode_with_previous(
     input: &[u8],
     previous: Option<&Huffman>,
 ) -> (Vec<u8>, Option<Huffman>) {
-    if input.len() < 32 {
+    if input.len() < 8 {
         let run = input.len() > 1 && input.iter().all(|&byte| byte == input[0]);
         return (encode_raw_or_rle(input, run), None);
     }
@@ -42,51 +42,20 @@ pub(super) fn encode_with_previous(
         Some((lo, hi))
     });
 
-    // Build length-limited widths on stack (zero heap allocation).
-    let fresh_widths = tinyimg_entropy::byte_code_lengths(&counts, 11);
-    let fresh_info = fresh_widths.and_then(|widths| {
-        let mut fresh_bits = 0usize;
-        let mut last = 0usize;
-        let mut depth = 0u8;
-        for (sym, (&c, &w)) in counts.iter().zip(&widths).enumerate() {
-            if c != 0 {
-                last = sym;
-                fresh_bits += c as usize * usize::from(w);
-                if w > depth {
-                    depth = w;
+    if input.len() < 32 {
+        if let Some((r_lo, _)) = reuse_bounds {
+            if r_lo < raw_size {
+                if let Some(packed) = previous.unwrap().pack(input, Vec::new(), 3) {
+                    if packed.len() < raw_size {
+                        return (packed, None);
+                    }
                 }
             }
         }
-        let body_no_tree_lo = jump + (fresh_bits + streams).div_ceil(8);
-        // Fast reject if even with minimal 2-byte tree header, fresh can't beat raw or guaranteed reuse.
-        let min_hdr = huf_header_width(input.len(), body_no_tree_lo + 2, single)?;
-        let min_fresh = min_hdr + 2 + body_no_tree_lo;
-        if min_fresh >= raw_size {
-            return None;
-        }
-        if let Some((_, reuse_hi)) = reuse_bounds {
-            if min_fresh >= reuse_hi && reuse_hi < raw_size {
-                return None;
-            }
-        }
-        let mut weights = [0u8; 256];
-        let mut distribution = [0u16; 12];
-        for (weight, width) in weights.iter_mut().zip(widths) {
-            if width != 0 {
-                *weight = depth + 1 - width;
-                distribution[usize::from(*weight)] += 1;
-            }
-        }
-        let header = tree_header(&weights[..last])?;
-        let body_lo = header.len() + body_no_tree_lo;
-        let body_hi = body_lo + (streams - 1);
-        let lo = huf_header_width(input.len(), body_lo, single)? + body_lo;
-        let hi = huf_header_width(input.len(), body_hi, single).unwrap_or(5) + body_hi;
-        if lo >= raw_size {
-            return None;
-        }
-        Some((widths, weights, distribution, header, lo, hi))
-    });
+        return (encode_raw_or_rle(input, false), None);
+    }
+
+    let fresh_info = best_fresh_huffman(&counts, input.len(), single, streams, jump, raw_size, reuse_bounds);
 
     // Decide whether reuse, fresh, or raw wins — packing ONLY the winner (or both on a <=3B tie).
     match (reuse_bounds, fresh_info) {
@@ -152,6 +121,147 @@ pub(super) fn encode_with_previous(
     (encode_raw_or_rle(input, false), None)
 }
 
+type FreshInfo = ([u8; 256], [u8; 256], [u16; 12], Vec<u8>, usize, usize);
+
+fn eval_fresh_depth(
+    counts: &[u32; 256],
+    input_len: usize,
+    max_depth: u8,
+    single: bool,
+    streams: usize,
+    jump: usize,
+    raw_size: usize,
+    reuse_bounds: Option<(usize, usize)>,
+) -> Option<(FreshInfo, u8)> {
+    let widths = tinyimg_entropy::byte_code_lengths(counts, max_depth)?;
+    let mut fresh_bits = 0usize;
+    let mut last = 0usize;
+    let mut depth = 0u8;
+    for (sym, (&c, &w)) in counts.iter().zip(&widths).enumerate() {
+        if c != 0 {
+            last = sym;
+            fresh_bits += c as usize * usize::from(w);
+            if w > depth {
+                depth = w;
+            }
+        }
+    }
+    let body_no_tree_lo = jump + (fresh_bits + streams).div_ceil(8);
+    let min_hdr = huf_header_width(input_len, body_no_tree_lo + 2, single)?;
+    let min_fresh = min_hdr + 2 + body_no_tree_lo;
+    if min_fresh >= raw_size {
+        return None;
+    }
+    if let Some((_, reuse_hi)) = reuse_bounds {
+        if min_fresh >= reuse_hi && reuse_hi < raw_size {
+            return None;
+        }
+    }
+    let mut weights = [0u8; 256];
+    let mut distribution = [0u16; 12];
+    for (weight, width) in weights.iter_mut().zip(widths) {
+        if width != 0 {
+            *weight = depth + 1 - width;
+            distribution[usize::from(*weight)] += 1;
+        }
+    }
+    let header = tree_header(&weights[..last])?;
+    let body_lo = header.len() + body_no_tree_lo;
+    let body_hi = body_lo + (streams - 1);
+    let lo = huf_header_width(input_len, body_lo, single)? + body_lo;
+    let hi = huf_header_width(input_len, body_hi, single).unwrap_or(5) + body_hi;
+    if lo >= raw_size {
+        return None;
+    }
+    Some(((widths, weights, distribution, header, lo, hi), depth))
+}
+
+fn best_fresh_huffman(
+    counts: &[u32; 256],
+    input_len: usize,
+    single: bool,
+    streams: usize,
+    jump: usize,
+    raw_size: usize,
+    reuse_bounds: Option<(usize, usize)>,
+) -> Option<FreshInfo> {
+    let (mut best, depth) = eval_fresh_depth(
+        counts,
+        input_len,
+        11,
+        single,
+        streams,
+        jump,
+        raw_size,
+        reuse_bounds,
+    )?;
+    // On small-to-medium literal sections, slightly limiting max code length can shrink
+    // the FSE weight header more than it adds to the bitstream.
+    if input_len < 32_768 && depth >= 9 && best.3.len() > 16 {
+        let min_alt = if input_len < 8192 { 8 } else { depth - 1 };
+        for alt_depth in (min_alt..depth).rev() {
+            if let Some((cand, _)) = eval_fresh_depth(
+                counts,
+                input_len,
+                alt_depth,
+                single,
+                streams,
+                jump,
+                raw_size,
+                reuse_bounds,
+            ) {
+                if cand.4 < best.4 {
+                    best = cand;
+                }
+            }
+        }
+    }
+    Some(best)
+}
+
+/// Computes scaled literal bit prices (`fse::PRICE_SCALE = 256` per bit) for the optimal parser.
+pub(super) fn literal_symbol_prices(counts: &[u32; 256], out: &mut [u32; 256]) {
+    let total: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+    if total < 32 {
+        out.fill(8 * fse::PRICE_SCALE);
+        return;
+    }
+    if let Some(widths) = tinyimg_entropy::byte_code_lengths(counts, 11) {
+        let mut huf_bits = 0u64;
+        let mut active = 0u64;
+        let mut max_w = 0u8;
+        for (&c, &w) in counts.iter().zip(&widths) {
+            if c != 0 {
+                active += 1;
+                huf_bits += u64::from(c) * u64::from(w);
+                if w > max_w {
+                    max_w = w;
+                }
+            }
+        }
+        // If literals are nearly incompressible (raw mode wins), every byte costs exactly 8 bits.
+        if huf_bits + active * 4 >= total * 8 {
+            out.fill(8 * fse::PRICE_SCALE);
+            return;
+        }
+        let total_f = total as f64;
+        let unseen = (u32::from(max_w) + 1).min(12) * fse::PRICE_SCALE;
+        for (sym, slot) in out.iter_mut().enumerate() {
+            let w = widths[sym];
+            if w != 0 {
+                let huf = f64::from(w);
+                let shan = (total_f / f64::from(counts[sym])).log2().clamp(0.5, 11.5);
+                let bits = 0.75 * huf + 0.25 * shan;
+                *slot = (bits * fse::PRICE_SCALE as f64) as u32;
+            } else {
+                *slot = unseen;
+            }
+        }
+    } else {
+        out.fill(8 * fse::PRICE_SCALE);
+    }
+}
+
 fn encode_raw_or_rle(input: &[u8], run: bool) -> Vec<u8> {
     let width = raw_header_size(input.len());
     let kind = u32::from(run);
@@ -206,6 +316,7 @@ fn build_huffman(widths: [u8; 256], weights: &[u8; 256], distribution: [u16; 12]
     Huffman { widths, codes }
 }
 
+#[derive(Clone)]
 pub(super) struct Huffman {
     widths: [u8; 256],
     codes: [u16; 256],
@@ -228,7 +339,7 @@ impl Huffman {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn reuse(&self, input: &[u8], baseline: usize) -> Option<Vec<u8>> {
-        if input.len() < 32 || baseline <= 4 {
+        if input.len() < 8 || baseline <= 4 {
             return None;
         }
         let mut bits = 0usize;

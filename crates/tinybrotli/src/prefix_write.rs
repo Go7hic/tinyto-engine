@@ -22,6 +22,42 @@ impl Codebook {
         Self::from_widths(widths.to_vec())
     }
 
+    /// Build a Huffman codebook with Brotli-style RLE count smoothing, keeping the smoothed
+    /// tree only when its exact serialized cost (`header + data`) is strictly smaller.
+    pub(super) fn new_rle_opt(counts: &[u32], limit: u8) -> Self {
+        let orig_widths = prefix_code_lengths(counts, limit).unwrap();
+        let orig_cost = exact_cost_from_widths(&orig_widths, counts);
+        let mut smoothed = counts.to_vec();
+        if optimize_counts_for_rle(&mut smoothed) {
+            if let Some(opt_widths) = prefix_code_lengths(&smoothed, limit) {
+                if exact_cost_from_widths(&opt_widths, counts) < orig_cost {
+                    return Self::from_widths(opt_widths);
+                }
+            }
+        }
+        Self::from_widths(orig_widths)
+    }
+
+    /// Byte-alphabet version of `new_rle_opt`.
+    pub(super) fn from_byte_counts_rle_opt(counts: &[u32; 256], limit: u8) -> Self {
+        let orig_widths = byte_code_lengths(counts, limit).unwrap();
+        let orig_cost = exact_cost_from_widths(&orig_widths, counts);
+        let mut smoothed = *counts;
+        if optimize_counts_for_rle(&mut smoothed) {
+            if let Some(opt_widths) = byte_code_lengths(&smoothed, limit) {
+                if exact_cost_from_widths(&opt_widths, counts) < orig_cost {
+                    return Self::from_widths(opt_widths.to_vec());
+                }
+            }
+        }
+        Self::from_widths(orig_widths.to_vec())
+    }
+
+    #[inline(always)]
+    pub(super) fn widths(&self) -> &[u8] {
+        &self.widths
+    }
+
     fn from_widths(widths: Vec<u8>) -> Self {
         let mut codes = canonical(&widths);
         if widths.iter().filter(|&&width| width != 0).count() == 1 {
@@ -243,4 +279,89 @@ fn complex_header_bits(lengths: &[u8]) -> usize {
         }
     }
     bits + extra_bits
+}
+
+/// Smooth runs of similar non-zero frequencies (and tiny zero gaps) to encourage longer RLE
+/// runs in the Brotli code-length header (inspired by Brotli's `OptimizeHuffmanCountsForRle`).
+/// Returns `true` if any count was modified.
+fn optimize_counts_for_rle(counts: &mut [u32]) -> bool {
+    let mut len = counts.len();
+    while len > 0 && counts[len - 1] == 0 {
+        len -= 1;
+    }
+    if len < 8 {
+        return false;
+    }
+    // Only beneficial when symbol frequencies are modest-to-medium relative to header cost.
+    let mut good_for_rle = vec![false; len];
+    let mut symbol = counts[0];
+    let mut stride = 0usize;
+    for i in 0..=len {
+        if i == len || counts[i] != symbol {
+            if (symbol == 0 && stride >= 5) || (symbol != 0 && stride >= 7) {
+                for g in &mut good_for_rle[i - stride..i] {
+                    *g = true;
+                }
+            }
+            stride = 1;
+            if i != len {
+                symbol = counts[i];
+            }
+        } else {
+            stride += 1;
+        }
+    }
+
+    let mut changed = false;
+    let mut stride = 0usize;
+    let mut limit =
+        256u64 * (u64::from(counts[0]) + u64::from(counts[1]) + u64::from(counts[2])) / 3 + 420;
+    let mut sum = 0u64;
+    for i in 0..=len {
+        if i == len
+            || good_for_rle[i]
+            || (counts[i] != 0 && (u64::from(counts[i]) * 256).abs_diff(limit) >= 1200)
+            || (counts[i] == 0 && limit >= 1200)
+        {
+            if stride >= 4 || (stride >= 3 && sum == 0) {
+                let mut count = (sum + (stride as u64) / 2) / (stride as u64);
+                if count < 1 && sum > 0 {
+                    count = 1;
+                }
+                if sum == 0 {
+                    count = 0;
+                }
+                let c32 = count.min(u32::MAX as u64) as u32;
+                for c in &mut counts[i - stride..i] {
+                    if *c != c32 {
+                        *c = c32;
+                        changed = true;
+                    }
+                }
+            }
+            stride = 0;
+            sum = 0;
+            if i < len.saturating_sub(2) {
+                limit = 256u64
+                    * (u64::from(counts[i]) + u64::from(counts[i + 1]) + u64::from(counts[i + 2]))
+                    / 3
+                    + 420;
+            } else if i < len {
+                limit = 256u64 * u64::from(counts[i]);
+            } else {
+                limit = 0;
+            }
+        }
+        if i < len {
+            stride += 1;
+            sum += u64::from(counts[i]);
+            if stride >= 4 {
+                limit = (256u64 * sum + (stride as u64) / 2) / (stride as u64);
+            }
+            if stride == 4 {
+                limit = limit.saturating_add(120);
+            }
+        }
+    }
+    changed
 }

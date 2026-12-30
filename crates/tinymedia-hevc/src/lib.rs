@@ -120,9 +120,9 @@ mod integration_tests {
         assert!(bokeh_stats.smooth64_ratio >= 0.65);
         assert!(bokeh_stats.temporal_sad < 2.2);
         let cfg = EncodeConfig::default();
-        assert_eq!(choose_initial_params(&cfg, bokeh_settings, bokeh_stats), (21, -3, 0));
+        assert_eq!(choose_initial_params(&cfg, bokeh_settings, bokeh_stats), (21, 0, 0));
 
-        // 1080p HighTexture moving vs low-motion selects cuTree-safe chroma offset (-5)
+        // 1080p HighTexture moving vs low-motion selects standard HEVC chroma offset (0)
         // and motion-adaptive base QP (24 moving, 25 medium, 26 low-motion).
         let hd_settings = VideoSettings {
             width: 1920,
@@ -137,12 +137,12 @@ mod integration_tests {
             smooth64_ratio: 0.1,
             temporal_sad: 4.5,
         };
-        assert_eq!(choose_initial_params(&cfg, hd_settings, moving_1080), (24, -5, -8));
+        assert_eq!(choose_initial_params(&cfg, hd_settings, moving_1080), (24, 0, -8));
         let static_1080 = ContentStats {
             temporal_sad: 1.4,
             ..moving_1080
         };
-        assert_eq!(choose_initial_params(&cfg, hd_settings, static_1080), (26, -5, -8));
+        assert_eq!(choose_initial_params(&cfg, hd_settings, static_1080), (26, 0, -8));
 
         let std_cam_720 = ContentStats {
             content_class: ContentClass::CameraVideo,
@@ -157,7 +157,7 @@ mod integration_tests {
             height: 1280,
             ..settings
         };
-        assert_eq!(choose_initial_params(&cfg, p720_settings, std_cam_720), (21, -3, -3));
+        assert_eq!(choose_initial_params(&cfg, p720_settings, std_cam_720), (21, 0, -3));
     }
 
     #[test]

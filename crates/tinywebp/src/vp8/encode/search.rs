@@ -51,19 +51,43 @@ impl Target {
         self.weight.iter().sum::<f32>() / 16.0
     }
 
-    fn error(&self, plane: &Plane, x: usize, y: usize) -> f32 {
-        (0..4)
-            .map(|j| {
+    fn error(&self, plane: &Plane, x: usize, y: usize, psy: f32) -> f32 {
+        let mut sse = 0.0f32;
+        if psy <= 0.0 {
+            for j in 0..4 {
                 let start = (y + j) * plane.stride + x;
-                (0..4)
-                    .map(|i| {
-                        let d =
-                            f32::from(self.samples[j * 4 + i]) - f32::from(plane.pixels[start + i]);
-                        self.weight[j * 4 + i] * d * d
-                    })
-                    .sum::<f32>()
-            })
-            .sum()
+                for i in 0..4 {
+                    let d =
+                        f32::from(self.samples[j * 4 + i]) - f32::from(plane.pixels[start + i]);
+                    sse += self.weight[j * 4 + i] * d * d;
+                }
+            }
+            return sse;
+        }
+        let mut sum_s = 0.0f32;
+        let mut sum_r = 0.0f32;
+        let mut sum_s2 = 0.0f32;
+        let mut sum_r2 = 0.0f32;
+        let mut sum_w = 0.0f32;
+        for j in 0..4 {
+            let start = (y + j) * plane.stride + x;
+            for i in 0..4 {
+                let s = f32::from(self.samples[j * 4 + i]);
+                let r = f32::from(plane.pixels[start + i]);
+                let w = self.weight[j * 4 + i];
+                let d = s - r;
+                sse += w * d * d;
+                sum_s += s;
+                sum_r += r;
+                sum_s2 += s * s;
+                sum_r2 += r * r;
+                sum_w += w;
+            }
+        }
+        let var_s = (sum_s2 - sum_s * sum_s * (1.0 / 16.0)).max(0.0);
+        let var_r = (sum_r2 - sum_r * sum_r * (1.0 / 16.0)).max(0.0);
+        let contrast_loss = (var_s.sqrt() - var_r.sqrt()).powi(2);
+        sse + psy * (sum_w * (1.0 / 16.0)) * contrast_loss
     }
 }
 
@@ -192,6 +216,7 @@ pub(super) struct Search<'a> {
     pub(super) deadzone: f32,
     pub(super) mode_bias: f32,
     pub(super) chroma_weight: f32,
+    pub(super) skip_probability: Option<u8>,
 }
 
 impl Search<'_> {
@@ -235,6 +260,8 @@ impl Search<'_> {
         &self,
         source: &Source,
         y_weight: &[f32],
+        u_weight: &[f32],
+        v_weight: &[f32],
         planes: [&mut Plane; 3],
         x: usize,
         y: usize,
@@ -254,19 +281,19 @@ impl Search<'_> {
             )
         });
         let uv_dims = (source.width.div_ceil(2), source.height.div_ceil(2));
-        let make_uv = |data: &[u8]| -> [Target; 4] {
+        let make_uv = |data: &[u8], w: &[f32]| -> [Target; 4] {
             std::array::from_fn(|i| {
                 Target::new(
                     data,
-                    &source.uv_weight,
+                    w,
                     uv_dims,
                     x / 2 + 4 * (i % 2),
                     y / 2 + 4 * (i / 2),
                 )
             })
         };
-        let u_targets = make_uv(&source.u);
-        let v_targets = make_uv(&source.v);
+        let u_targets = make_uv(&source.u, u_weight);
+        let v_targets = make_uv(&source.v, v_weight);
 
         let mut out = Block {
             y_mode: Some(DC),
@@ -276,6 +303,7 @@ impl Search<'_> {
             levels: [[0; 16]; 24],
             segment,
         };
+        const LUMA_PSY: f32 = 0.35;
         let mut large_error = f32::INFINITY;
         let mut image16 = [0; 256];
         for mode in [DC, VERTICAL, HORIZONTAL, TRUE_MOTION] {
@@ -322,7 +350,7 @@ impl Search<'_> {
                 coeff[0] = reconstructed[i];
                 let (qx, qy) = (x + 4 * col, y + 4 * row);
                 py.add(qx, qy, coeff);
-                error += y_targets[i].error(py, qx, qy);
+                error += y_targets[i].error(py, qx, qy, LUMA_PSY);
                 local
             });
             let cost = self.score(error, rate);
@@ -363,7 +391,7 @@ impl Search<'_> {
                     .map(|&(node, bit)| self.rate.bit(probabilities[node], bit))
                     .sum::<f32>()
                     + self.bits(&local, 3, 0, top[col], side[row]);
-                let score = self.score(target.error(py, qx, qy), bits);
+                let score = self.score(target.error(py, qx, qy, LUMA_PSY), bits);
                 if score < best.0 {
                     best = (score, mode, local, plane_copy(py, qx, qy, 4));
                 }
@@ -378,21 +406,23 @@ impl Search<'_> {
             side[row] = top[col];
             levels[i] = local;
         }
-        if score4 < large_error {
+        let y_cost = if score4 < large_error {
             out.y_mode = None;
             out.y_small = modes;
             out.y_dc = [0; 16];
             out.levels[..16].copy_from_slice(&levels);
+            score4
         } else {
             plane_restore(py, x, y, 16, &image16);
-        }
-        let (x, y) = (x / 2, y / 2);
+            large_error
+        };
+        let (cx, cy) = (x / 2, y / 2);
         let mut chroma_score = f32::INFINITY;
         let mut best_u = [0; 64];
         let mut best_v = [0; 64];
         for mode in [DC, VERTICAL, HORIZONTAL, TRUE_MOTION] {
-            pu.pred_large(x, y, 8, mode);
-            pv.pred_large(x, y, 8, mode);
+            pu.pred_large(cx, cy, 8, mode);
+            pv.pred_large(cx, cy, 8, mode);
             let mut top = above.nz;
             let mut side = left.nz;
             let mut error = 0.0;
@@ -404,7 +434,7 @@ impl Search<'_> {
             for (begin, plane, targets) in [(4, &mut *pu, &u_targets), (6, &mut *pv, &v_targets)] {
                 for (i, target) in targets.iter().enumerate() {
                     let (row, col) = (i / 2, i % 2);
-                    let (qx, qy) = (x + 4 * col, y + 4 * row);
+                    let (qx, qy) = (cx + 4 * col, cy + 4 * row);
                     let local = self.quantize(
                         target.transform(plane, qx, qy),
                         quant.uv,
@@ -418,7 +448,7 @@ impl Search<'_> {
                     top[begin + col] = nonzero(&local, 0);
                     side[begin + row] = top[begin + col];
                     plane.add(qx, qy, dequantize(local, quant.uv));
-                    error += target.error(plane, qx, qy);
+                    error += target.error(plane, qx, qy, 0.0);
                     blocks[2 * (begin - 4) + i] = local;
                 }
             }
@@ -427,12 +457,72 @@ impl Search<'_> {
                 chroma_score = cost;
                 out.uv_mode = mode;
                 out.levels[16..].copy_from_slice(&blocks);
-                best_u = plane_copy(pu, x, y, 8);
-                best_v = plane_copy(pv, x, y, 8);
+                best_u = plane_copy(pu, cx, cy, 8);
+                best_v = plane_copy(pv, cx, cy, 8);
             }
         }
-        plane_restore(pu, x, y, 8, &best_u);
-        plane_restore(pv, x, y, 8, &best_v);
+        plane_restore(pu, cx, cy, 8, &best_u);
+        plane_restore(pv, cx, cy, 8, &best_v);
+
+        // Evaluate macroblock skip (zero residuals -> omits all 25 EOB tokens).
+        if !out.skip() {
+            let saved_y: [u8; 256] = plane_copy(py, x, y, 16);
+            let skip_p = self.skip_probability.unwrap_or(240);
+            let coded_cost =
+                y_cost + chroma_score + self.lambda * self.mode_bias * self.rate.bit(skip_p, false);
+            let mut best_skip_cost = coded_cost;
+            let mut chosen_skip: Option<(u8, u8)> = None;
+            let uv_skip_mode = out.uv_mode;
+            pu.pred_large(cx, cy, 8, uv_skip_mode);
+            pv.pred_large(cx, cy, 8, uv_skip_mode);
+            let skip_uv_err: f32 = u_targets
+                .iter()
+                .enumerate()
+                .map(|(i, t)| t.error(pu, cx + 4 * (i % 2), cy + 4 * (i / 2), 0.0))
+                .sum::<f32>()
+                + v_targets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| t.error(pv, cx + 4 * (i % 2), cy + 4 * (i / 2), 0.0))
+                    .sum::<f32>();
+            let uv_mode_rate: f32 = chroma_mode_path(uv_skip_mode)
+                .iter()
+                .map(|&(p, b)| self.rate.bit(p, b))
+                .sum();
+            let base_skip_rate = self.rate.bit(skip_p, true) + self.rate.bit(145, true) + uv_mode_rate;
+            let mut best_skip_y = [0u8; 256];
+            for y_skip_mode in [DC, VERTICAL, HORIZONTAL, TRUE_MOTION] {
+                py.pred_large(x, y, 16, y_skip_mode);
+                let skip_y_err: f32 = y_targets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| t.error(py, x + 4 * (i % 4), y + 4 * (i / 4), LUMA_PSY))
+                    .sum();
+                let skip_rate = base_skip_rate
+                    + large_mode_path(y_skip_mode)
+                        .iter()
+                        .map(|&(p, b)| self.rate.bit(p, b))
+                        .sum::<f32>();
+                let skip_cost =
+                    self.score(skip_y_err + skip_uv_err * self.chroma_weight, skip_rate);
+                if skip_cost < best_skip_cost {
+                    best_skip_cost = skip_cost;
+                    chosen_skip = Some((y_skip_mode, uv_skip_mode));
+                    best_skip_y = plane_copy(py, x, y, 16);
+                }
+            }
+            if let Some((ym, uvm)) = chosen_skip {
+                plane_restore(py, x, y, 16, &best_skip_y);
+                out.y_mode = Some(ym);
+                out.uv_mode = uvm;
+                out.y_dc = [0; 16];
+                out.levels = [[0; 16]; 24];
+            } else {
+                plane_restore(py, x, y, 16, &saved_y);
+                plane_restore(pu, cx, cy, 8, &best_u);
+                plane_restore(pv, cx, cy, 8, &best_v);
+            }
+        }
         out
     }
 }

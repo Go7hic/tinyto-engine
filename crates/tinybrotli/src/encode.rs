@@ -2,41 +2,21 @@
 
 use super::{
     bits::Writer,
+    block_split::{
+        cluster_byte_histograms, cluster_generic_histograms, estimate_clustered_mode_cost,
+        prune_command_split, split_symbols, write_context_map_optimal, xlog2x, xlog2x_table,
+        BlockSplit,
+    },
     decode::{byte_before, context},
     format::{self, COPY_BASE, COPY_BITS, INSERT_BASE, INSERT_BITS},
     matches::{fixup_recent, Command, Finder, Search},
     prefix_write::{exact_byte_tree_cost, exact_tree_cost, Codebook},
+    zopfli::{seed_parse, zopfli_dp, BlockCostModel, BtFinder},
     Effort,
 };
-use std::sync::OnceLock;
 
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
-
-const XLOG2X_LEN: usize = 32769;
-
-fn xlog2x_table() -> &'static [f64] {
-    static TABLE: OnceLock<Box<[f64]>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = Vec::with_capacity(XLOG2X_LEN);
-        table.push(0.0);
-        for n in 1..XLOG2X_LEN {
-            let f = n as f64;
-            table.push(f * f.log2());
-        }
-        table.into_boxed_slice()
-    })
-}
-
-#[inline(always)]
-fn xlog2x(n: usize, table: &[f64]) -> f64 {
-    if n < table.len() {
-        table[n]
-    } else {
-        let f = n as f64;
-        f * f.log2()
-    }
-}
 
 const INSERT_LUT: [u8; 128] = build_len_lut(&INSERT_BASE);
 const COPY_LUT: [u8; 128] = build_len_lut(&COPY_BASE);
@@ -56,7 +36,7 @@ const fn build_len_lut<const N: usize>(bases: &[usize; N]) -> [u8; 128] {
 }
 
 #[inline(always)]
-fn insert_code(length: usize) -> usize {
+pub(super) fn insert_code(length: usize) -> usize {
     if length < INSERT_LUT.len() {
         usize::from(INSERT_LUT[length])
     } else {
@@ -65,7 +45,7 @@ fn insert_code(length: usize) -> usize {
 }
 
 #[inline(always)]
-fn copy_code(length: usize) -> usize {
+pub(super) fn copy_code(length: usize) -> usize {
     if length < COPY_LUT.len() {
         usize::from(COPY_LUT[length])
     } else {
@@ -78,6 +58,17 @@ struct Plan {
     depth: usize,
     lazy: bool,
     context_models: usize,
+    block_split: bool,
+    max_lit_types: usize,
+    max_cmd_types: usize,
+    max_dist_types: usize,
+    max_lit_trees: usize,
+    max_dist_trees: usize,
+    zopfli_iters: usize,
+    bt_depth: usize,
+    nice_len: usize,
+    zopfli_queue: usize,
+    zopfli_trunc: usize,
 }
 
 impl Effort {
@@ -88,18 +79,51 @@ impl Effort {
                 depth: 4,
                 lazy: false,
                 context_models: 3,
+                block_split: false,
+                max_lit_types: 1,
+                max_cmd_types: 1,
+                max_dist_types: 1,
+                max_lit_trees: 16,
+                max_dist_trees: 4,
+                zopfli_iters: 0,
+                bt_depth: 0,
+                nice_len: 0,
+                zopfli_queue: 0,
+                zopfli_trunc: 0,
             },
             Self::Smart => Plan {
-                block: 1 << 20,
+                block: 2 << 20,
                 depth: 12,
                 lazy: true,
-                context_models: 7,
+                context_models: 16,
+                block_split: true,
+                max_lit_types: 32,
+                max_cmd_types: 16,
+                max_dist_types: 16,
+                max_lit_trees: 96,
+                max_dist_trees: 48,
+                zopfli_iters: 2,
+                bt_depth: 96,
+                nice_len: 192,
+                zopfli_queue: 4,
+                zopfli_trunc: 18,
             },
             Self::Archive => Plan {
                 block: 2 << 20,
                 depth: 32,
                 lazy: true,
-                context_models: 10,
+                context_models: 22,
+                block_split: true,
+                max_lit_types: 48,
+                max_cmd_types: 24,
+                max_dist_types: 24,
+                max_lit_trees: 128,
+                max_dist_trees: 64,
+                zopfli_iters: 3,
+                bt_depth: 192,
+                nice_len: 256,
+                zopfli_queue: 8,
+                zopfli_trunc: 32,
             },
         }
     }
@@ -113,38 +137,36 @@ pub(super) fn write(
 ) -> Option<Vec<u8>> {
     let mut plan = effort.plan();
     let text = input.len() >= 64 << 10 && is_text_like(input);
-    let reblock = text && !matches!(effort, Effort::Fast);
-    if text {
-        plan.block = match effort {
-            Effort::Fast => 128 << 10,
-            Effort::Smart => 160 << 10,
-            Effort::Archive => 192 << 10,
-        };
+    let reblock = text && !plan.block_split && !matches!(effort, Effort::Fast);
+    if text && !plan.block_split {
+        plan.block = 128 << 10;
     }
     let search = Search {
         literal_bits: if text { 4 } else { 5 },
         short_matches: text,
-        use_dict: text && !matches!(effort, Effort::Fast),
+        use_dict: !matches!(effort, Effort::Fast),
     };
-    if let Some((alt_plan, alt_search)) = mixed_plan(input, byte_limit, effort) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let (best, alt) = rayon::join(
-                || write_plan(input, window, byte_limit, &plan, search, reblock),
-                || write_plan(input, window, byte_limit, &alt_plan, alt_search, false),
-            );
-            return match (best, alt) {
-                (Some(a), Some(b)) => Some(if b.len() < a.len() { b } else { a }),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let best = write_plan(input, window, byte_limit, &plan, search, reblock);
-            let ceiling = best.as_ref().map_or(byte_limit, Vec::len);
-            return write_plan(input, window, ceiling, &alt_plan, alt_search, false).or(best);
+    if plan.zopfli_iters == 0 {
+        if let Some((alt_plan, alt_search)) = mixed_plan(input, byte_limit, effort) {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let (best, alt) = rayon::join(
+                    || write_plan(input, window, byte_limit, &plan, search, reblock),
+                    || write_plan(input, window, byte_limit, &alt_plan, alt_search, false),
+                );
+                return match (best, alt) {
+                    (Some(a), Some(b)) => Some(if b.len() < a.len() { b } else { a }),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let best = write_plan(input, window, byte_limit, &plan, search, reblock);
+                let ceiling = best.as_ref().map_or(byte_limit, Vec::len);
+                return write_plan(input, window, ceiling, &alt_plan, alt_search, false).or(best);
+            }
         }
     }
     write_plan(input, window, byte_limit, &plan, search, reblock)
@@ -205,6 +227,88 @@ fn write_plan(
 
     let window_limit = ((1 << window) - 16).min(input.len());
     let starts: Vec<usize> = (0..input.len()).step_by(plan.block).collect();
+
+    if plan.zopfli_iters > 0 && input.len() >= 1024 {
+        let mut recent = format::LAST_DISTANCES;
+        let mut bt = BtFinder::new(window_limit, plan.bt_depth, plan.nice_len, search.use_dict);
+        for &start in &starts {
+            let end = (start + plan.block).min(input.len());
+            let last = end == input.len();
+            let size = end - start;
+            let store = bt.build_matches(input, start, end);
+
+            // Seed pass: fast lazy parse over precomputed BST matches to learn exact Huffman models.
+            let mut seed_recent = recent;
+            let seed_cmds = seed_parse(
+                input,
+                start,
+                end,
+                window_limit,
+                &store,
+                &mut seed_recent,
+                search.literal_bits,
+            );
+            let (mut best_writer, mut cost_model) =
+                encode_split_block(&seed_cmds, input, start, size, last, plan, true, 0);
+            let mut best_recent = seed_recent;
+
+            for iter in 0..plan.zopfli_iters {
+                let model = cost_model.as_ref().unwrap();
+                let cand_cmds = zopfli_dp(
+                    input,
+                    start,
+                    end,
+                    window_limit,
+                    &store,
+                    model,
+                    &recent,
+                    plan.zopfli_queue,
+                    plan.zopfli_trunc,
+                );
+                let mut cand_recent = recent;
+                let mut cand_cmds_fixed = cand_cmds;
+                fixup_recent(&mut cand_cmds_fixed, window_limit, &mut cand_recent);
+                let need_next = iter + 1 < plan.zopfli_iters;
+                let (cand_writer, next_model) = encode_split_block(
+                    &cand_cmds_fixed,
+                    input,
+                    start,
+                    size,
+                    last,
+                    plan,
+                    need_next,
+                    iter + 1,
+                );
+                let prev_bits = best_writer.bits();
+                let new_bits = cand_writer.bits();
+                if new_bits < prev_bits {
+                    best_writer = cand_writer;
+                    best_recent = cand_recent;
+                }
+                cost_model = next_model;
+                // Stop early if Pass 2+ improved by less than 0.03%.
+                if iter >= 1 && prev_bits.saturating_sub(new_bits) * 3300 < prev_bits {
+                    break;
+                }
+            }
+
+            if best_writer.bits() <= size * 8 {
+                stream.append(best_writer);
+                recent = best_recent;
+            } else {
+                format::write_meta(&mut stream, size, false, true);
+                stream.append_raw(&input[start..end]);
+                if last {
+                    format::write_meta(&mut stream, 0, true, false);
+                }
+            }
+            if stream.bits().div_ceil(8) >= byte_limit {
+                return None;
+            }
+        }
+        let output = stream.finish();
+        return (output.len() < byte_limit).then_some(output);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     if starts.len() > 1 {
@@ -578,6 +682,9 @@ fn is_text_like(data: &[u8]) -> bool {
 }
 
 fn write_block(commands: &[Command], input: &[u8], size: usize, last: bool, plan: &Plan) -> Writer {
+    if plan.block_split && size >= 4096 {
+        return write_split_block(commands, input, size, last, plan);
+    }
     let mut command_stats = [0u32; 704];
     let mut writes = Vec::with_capacity(commands.len());
     for command in commands {
@@ -1146,22 +1253,7 @@ fn exact_map_bits(map: &[u8], count: usize) -> usize {
 }
 
 fn write_map(map: &[u8], count: usize) -> Writer {
-    let mut bits = Writer::default();
-    format::write_count(&mut bits, count);
-    if count > 1 {
-        let mut tally = vec![0; count];
-        for &item in map {
-            tally[usize::from(item)] += 1;
-        }
-        let model = Codebook::new(&tally, 15);
-        bits.put(0, 1);
-        model.write(&mut bits);
-        for &item in map {
-            model.put(&mut bits, usize::from(item));
-        }
-        bits.put(0, 1);
-    }
-    bits
+    write_context_map_optimal(map, count)
 }
 
 type DistanceCode = (usize, u32, u8);
@@ -1183,7 +1275,11 @@ struct DistanceTrees {
 }
 
 #[inline(always)]
-fn encode_distance_sym(distance: usize, direct_count: usize, postfix: u8) -> (usize, u32, u8) {
+pub(super) fn encode_distance_sym(
+    distance: usize,
+    direct_count: usize,
+    postfix: u8,
+) -> (usize, u32, u8) {
     if distance <= direct_count {
         (15 + distance, 0, 0)
     } else {
@@ -1198,78 +1294,146 @@ fn encode_distance_sym(distance: usize, direct_count: usize, postfix: u8) -> (us
     }
 }
 
-impl DistanceModel {
-    fn select(commands: &[Command], writes: &[(usize, usize, usize)], effort: usize) -> Self {
-        // Aggregate compact distance summary in ONE pass instead of scanning all commands 10x.
-        const MAX_DIRECT: usize = 60; // max direct (15) << max postfix (2)
-        let mut short_counts = [0u32; 16];
-        let mut small_dists = [0u32; MAX_DIRECT + 1];
-        let mut large_dists: Vec<u32> = Vec::new();
-        for (command, &(symbol, _, _)) in commands.iter().zip(writes) {
-            if command.distance == 0 || symbol < 128 {
-                continue;
-            }
-            if let Some(short) = command.short {
-                short_counts[short] += 1;
-            } else if command.distance <= MAX_DIRECT {
-                small_dists[command.distance] += 1;
-            } else {
-                large_dists.push(command.distance as u32);
+fn select_distance_params(
+    commands: &[Command],
+    writes: &[(usize, usize, usize)],
+    effort: usize,
+) -> (usize, u8) {
+    const MAX_DIRECT: usize = 120; // max direct (15) << max postfix (3)
+    let mut short_counts = [0u32; 16];
+    let mut small_dists = [0u32; MAX_DIRECT + 1];
+    let mut large_dists: Vec<u32> = Vec::new();
+    for (command, &(symbol, _, _)) in commands.iter().zip(writes) {
+        if command.distance == 0 || symbol < 128 {
+            continue;
+        }
+        if let Some(short) = command.short {
+            short_counts[short] += 1;
+        } else if command.distance <= MAX_DIRECT {
+            small_dists[command.distance] += 1;
+        } else {
+            large_dists.push(command.distance as u32);
+        }
+    }
+
+    let candidates = [
+        (0usize, 0u8),
+        (2, 0),
+        (4, 0),
+        (8, 0),
+        (12, 0),
+        (15, 0),
+        (0, 1),
+        (2, 1),
+        (4, 1),
+        (8, 1),
+        (12, 1),
+        (0, 2),
+        (2, 2),
+        (4, 2),
+        (8, 2),
+        (12, 2),
+        (15, 2),
+        (0, 3),
+        (2, 3),
+        (4, 3),
+        (8, 3),
+        (12, 3),
+        (15, 3),
+    ];
+
+    let mut scored: Vec<(usize, usize, u8)> = Vec::with_capacity(candidates.len());
+    let mut tally = [0u32; 16 + MAX_DIRECT + (48 << 3)];
+
+    for &(direct, postfix) in candidates.iter().take(effort.min(candidates.len())) {
+        let direct_count = direct << postfix;
+        let alphabet = 16 + direct_count + (48 << postfix);
+        tally[..alphabet].fill(0);
+        tally[..16].copy_from_slice(&short_counts);
+        let mut extra_bits = 0usize;
+        for d in 1..=MAX_DIRECT {
+            let freq = small_dists[d];
+            if freq != 0 {
+                let (code, _, width) = encode_distance_sym(d, direct_count, postfix);
+                tally[code] += freq;
+                extra_bits += usize::from(width) * freq as usize;
             }
         }
+        let pf_mask = (1usize << postfix) - 1;
+        let code_base = 16 + direct_count;
+        for &d32 in &large_dists {
+            let shifted = d32 as usize - direct_count - 1;
+            let low = shifted & pf_mask;
+            let normalized = (shifted >> postfix) + 4;
+            let width = normalized.ilog2() as u8 - 1;
+            let side = (normalized >> width) & 1;
+            let upper = 2 * (usize::from(width) - 1) + side;
+            let code = code_base + (upper << postfix) + low;
+            tally[code] += 1;
+            extra_bits += usize::from(width);
+        }
+        let cost = 1 + exact_tree_cost(&tally[..alphabet], 15) + extra_bits;
+        scored.push((cost, direct, postfix));
+    }
+    scored.sort_unstable_by_key(|&(c, _, _)| c);
+    let mut best_direct = scored[0].1;
+    let mut best_postfix = scored[0].2;
 
-        let candidates = [
-            (0usize, 0u8),
-            (4, 0),
-            (12, 0),
-            (0, 1),
-            (4, 1),
-            (12, 1),
-            (0, 2),
-            (8, 2),
-            (12, 2),
-            (15, 2),
+    // Refine top 4 candidates using exact 4-context distance cost when effort is high.
+    if effort >= 16 && scored.len() > 1 {
+        let mut ctx_hists = [
+            vec![0u32; 520],
+            vec![0u32; 520],
+            vec![0u32; 520],
+            vec![0u32; 520],
         ];
-
-        let mut best_direct = 0usize;
-        let mut best_postfix = 0u8;
         let mut best_cost = usize::MAX;
-        let mut tally = [0u32; 16 + MAX_DIRECT + (48 << 2)];
-
-        for &(direct, postfix) in candidates.iter().take(effort) {
+        for &(_, direct, postfix) in scored.iter().take(4) {
             let direct_count = direct << postfix;
             let alphabet = 16 + direct_count + (48 << postfix);
-            tally[..alphabet].fill(0);
-            tally[..16].copy_from_slice(&short_counts);
-            let mut extra_bits = 0usize;
-            for d in 1..=MAX_DIRECT {
-                let freq = small_dists[d];
-                if freq != 0 {
-                    let (code, _, width) = encode_distance_sym(d, direct_count, postfix);
-                    tally[code] += freq;
-                    extra_bits += usize::from(width) * freq as usize;
-                }
+            for h in &mut ctx_hists {
+                h[..alphabet].fill(0);
             }
-            let pf_mask = (1usize << postfix) - 1;
-            let code_base = 16 + direct_count;
-            for &d32 in &large_dists {
-                let shifted = d32 as usize - direct_count - 1;
-                let low = shifted & pf_mask;
-                let normalized = (shifted >> postfix) + 4;
-                let width = normalized.ilog2() as u8 - 1;
-                let side = (normalized >> width) & 1;
-                let upper = 2 * (usize::from(width) - 1) + side;
-                let code = code_base + (upper << postfix) + low;
-                tally[code] += 1;
+            let mut extra_bits = 0usize;
+            for (cmd, &(symbol, _, _)) in commands.iter().zip(writes) {
+                if cmd.distance == 0 || symbol < 128 {
+                    continue;
+                }
+                let (code, width) = if let Some(short) = cmd.short {
+                    (short, 0)
+                } else {
+                    let (c, _, w) = encode_distance_sym(cmd.distance, direct_count, postfix);
+                    (c, w)
+                };
+                ctx_hists[format::distance_context(cmd.length)][code] += 1;
                 extra_bits += usize::from(width);
             }
-            let cost = 1 + exact_tree_cost(&tally[..alphabet], 15) + extra_bits;
-            if cost < best_cost {
-                best_cost = cost;
+            // Compare 1 merged tree vs 4 separate context trees (approximate upper bound of clustered).
+            tally[..alphabet].fill(0);
+            let mut split_cost = 12usize;
+            for h in &ctx_hists {
+                if h[..alphabet].iter().any(|&c| c != 0) {
+                    split_cost += exact_tree_cost(&h[..alphabet], 15);
+                    for i in 0..alphabet {
+                        tally[i] += h[i];
+                    }
+                }
+            }
+            let merged_cost = 1 + exact_tree_cost(&tally[..alphabet], 15);
+            let total = merged_cost.min(split_cost) + extra_bits;
+            if total < best_cost {
+                best_cost = total;
                 best_direct = direct;
                 best_postfix = postfix;
             }
         }
+    }
+    (best_direct, best_postfix)
+}
+
+impl DistanceModel {
+    fn select(commands: &[Command], writes: &[(usize, usize, usize)], effort: usize) -> Self {
+        let (best_direct, best_postfix) = select_distance_params(commands, writes, effort);
 
         // Materialize `codes` ONCE for the winning `(direct, postfix)`.
         let direct_count = best_direct << best_postfix;
@@ -1387,4 +1551,730 @@ impl DistanceTrees {
             cost,
         }
     }
+}
+
+/// Score a 64-context literal histogram array by conditional entropy + symbol overhead.
+fn score_context_mode(hists: &[[u32; 256]; 64], table: &[f64]) -> f64 {
+    let mut est = 0.0f64;
+    for h in hists {
+        let mut tot = 0usize;
+        let mut nz = 0usize;
+        let mut sx = 0.0f64;
+        for &c in h {
+            if c != 0 {
+                tot += c as usize;
+                nz += 1;
+                sx += xlog2x(c as usize, table);
+            }
+        }
+        if tot != 0 {
+            est += xlog2x(tot, table) - sx + (nz as f64) * 5.0;
+        }
+    }
+    est
+}
+
+struct SplitLiteralResult {
+    split: BlockSplit,
+    modes: Vec<u8>,
+    map: Vec<u8>,
+    map_bits: Writer,
+    tree_bits: Writer,
+    trees: Vec<Codebook>,
+    hists: Vec<[u32; 256]>,
+    total_cost: usize,
+}
+
+fn build_split_literals(
+    commands: &[Command],
+    input: &[u8],
+    lit_syms: &[u16],
+    plan: &Plan,
+) -> SplitLiteralResult {
+    let total_lits = lit_syms.len();
+    if total_lits == 0 {
+        let tree = Codebook::from_byte_counts(&[0u32; 256], 15);
+        let mut tree_bits = Writer::default();
+        tree.write(&mut tree_bits);
+        let map = vec![0u8; 64];
+        let map_bits = write_context_map_optimal(&map, 1);
+        let total_cost = 1 + 2 + map_bits.bits() + tree_bits.bits();
+        return SplitLiteralResult {
+            split: BlockSplit::single(1),
+            modes: vec![0],
+            map,
+            map_bits,
+            tree_bits,
+            trees: vec![tree],
+            hists: vec![[0u32; 256]],
+            total_cost,
+        };
+    }
+
+    let table = xlog2x_table();
+
+    // Candidate 1: 1-block clustered across all 4 context modes (pick best mode).
+    let single_candidate = {
+        let mut all_modes: [[[u32; 256]; 64]; 4] = [[[0u32; 256]; 64]; 4];
+        for cmd in commands {
+            if cmd.insert == 0 {
+                continue;
+            }
+            let mut prev = byte_before(input, cmd.start, 1);
+            let mut earlier = byte_before(input, cmd.start, 2);
+            for &b in &input[cmd.start..cmd.start + cmd.insert] {
+                let s = usize::from(b);
+                all_modes[0][context(0, prev, earlier)][s] += 1;
+                all_modes[1][context(1, prev, earlier)][s] += 1;
+                all_modes[2][context(2, prev, earlier)][s] += 1;
+                all_modes[3][context(3, prev, earlier)][s] += 1;
+                earlier = prev;
+                prev = b;
+            }
+        }
+        let mut mode_order: [(f64, u8); 4] =
+            std::array::from_fn(|m| (score_context_mode(&all_modes[m], table), m as u8));
+        mode_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut best_mode = mode_order[0].1;
+        let mut best_hists = Vec::new();
+        let mut best_map = Vec::new();
+        let mut best_map_bits = Writer::default();
+        let mut best_cost = usize::MAX;
+        // Check top 3 modes with exact clustering + map + Huffman tree cost.
+        for &(_, m) in mode_order.iter().take(3) {
+            let (hists, map) = cluster_byte_histograms(&all_modes[usize::from(m)], 64);
+            let map_bits = write_context_map_optimal(&map, hists.len());
+            let trees_cost: usize = hists.iter().map(|h| exact_byte_tree_cost(h, 15)).sum();
+            let cost = 1 + 2 + map_bits.bits() + trees_cost;
+            if cost < best_cost {
+                best_cost = cost;
+                best_mode = m;
+                best_hists = hists;
+                best_map = map;
+                best_map_bits = map_bits;
+            }
+        }
+        (best_mode, best_hists, best_map, best_map_bits, best_cost)
+    };
+
+    // Candidate 2: Multi-block literal split + per-block best context mode + cross-block clustering.
+    let split = split_symbols(
+        lit_syms,
+        256,
+        plan.max_lit_types,
+        512,
+        32,
+        20.0,
+        170.0,
+        7.5,
+    );
+
+    let multi_candidate = if split.num_types > 1 {
+        let k = split.num_types;
+        // Collect all 4 context modes for every literal block type in ONE pass.
+        let mut per_block: Vec<[[[u32; 256]; 64]; 4]> = vec![[[[0u32; 256]; 64]; 4]; k];
+        let mut seg_idx = 0usize;
+        let mut seg_rem = split.lengths[0];
+        let mut cur_type = usize::from(split.types[0]);
+        for cmd in commands {
+            if cmd.insert == 0 {
+                continue;
+            }
+            let mut prev = byte_before(input, cmd.start, 1);
+            let mut earlier = byte_before(input, cmd.start, 2);
+            for &b in &input[cmd.start..cmd.start + cmd.insert] {
+                if seg_rem == 0 {
+                    seg_idx += 1;
+                    cur_type = usize::from(split.types[seg_idx]);
+                    seg_rem = split.lengths[seg_idx];
+                }
+                seg_rem -= 1;
+                let s = usize::from(b);
+                let blk = &mut per_block[cur_type];
+                blk[0][context(0, prev, earlier)][s] += 1;
+                blk[1][context(1, prev, earlier)][s] += 1;
+                blk[2][context(2, prev, earlier)][s] += 1;
+                blk[3][context(3, prev, earlier)][s] += 1;
+                earlier = prev;
+                prev = b;
+            }
+        }
+
+        // Choose the best context mode per literal block type (screen all 4, cluster-verify top 2).
+        let mut modes = Vec::with_capacity(k);
+        let mut combined_ctx_hists: Vec<[u32; 256]> = Vec::with_capacity(k * 64);
+        for blk in &per_block {
+            let mut order: [(f64, usize); 4] =
+                std::array::from_fn(|m| (score_context_mode(&blk[m], table), m));
+            order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let m0 = order[0].1;
+            let m1 = order[1].1;
+            let best_m = if estimate_clustered_mode_cost(&blk[m1])
+                < estimate_clustered_mode_cost(&blk[m0])
+            {
+                m1
+            } else {
+                m0
+            };
+            modes.push(best_m as u8);
+            combined_ctx_hists.extend_from_slice(&blk[best_m]);
+        }
+
+        let (hists, map) = cluster_byte_histograms(&combined_ctx_hists, plan.max_lit_trees);
+        let map_bits = write_context_map_optimal(&map, hists.len());
+        let trees_cost: usize = hists.iter().map(|h| exact_byte_tree_cost(h, 15)).sum();
+        let cost = split.overhead_bits() + 2 * k + map_bits.bits() + trees_cost;
+        Some((split, modes, hists, map, map_bits, cost))
+    } else {
+        None
+    };
+
+    let (win_split, win_modes, win_hists, win_map, win_map_bits, win_cost) =
+        if let Some((sp, modes, hists, map, map_bits, cost)) = multi_candidate {
+            if cost < single_candidate.4 {
+                (sp, modes, hists, map, map_bits, cost)
+            } else {
+                (
+                    BlockSplit::single(total_lits),
+                    vec![single_candidate.0],
+                    single_candidate.1,
+                    single_candidate.2,
+                    single_candidate.3,
+                    single_candidate.4,
+                )
+            }
+        } else {
+            (
+                BlockSplit::single(total_lits),
+                vec![single_candidate.0],
+                single_candidate.1,
+                single_candidate.2,
+                single_candidate.3,
+                single_candidate.4,
+            )
+        };
+
+    let mut tree_bits = Writer::default();
+    let mut trees = Vec::with_capacity(win_hists.len());
+    for h in &win_hists {
+        let cb = Codebook::from_byte_counts_rle_opt(h, 15);
+        cb.write(&mut tree_bits);
+        trees.push(cb);
+    }
+
+    SplitLiteralResult {
+        split: win_split,
+        modes: win_modes,
+        map: win_map,
+        map_bits: win_map_bits,
+        tree_bits,
+        trees,
+        hists: win_hists,
+        total_cost: win_cost,
+    }
+}
+
+struct SplitDistanceResult {
+    split: BlockSplit,
+    map: Vec<u8>,
+    map_bits: Writer,
+    tree_bits: Writer,
+    trees: Vec<Codebook>,
+    hists: Vec<Vec<u32>>,
+    total_cost: usize,
+}
+
+fn build_split_distances(
+    dist_syms: &[u16],
+    dist_ctxs: &[u8],
+    alphabet: usize,
+    plan: &Plan,
+) -> SplitDistanceResult {
+    let total = dist_syms.len();
+    if total == 0 {
+        let tree = Codebook::new(&vec![0u32; alphabet], 15);
+        let mut tree_bits = Writer::default();
+        tree.write(&mut tree_bits);
+        let map = vec![0u8; 4];
+        let map_bits = write_context_map_optimal(&map, 1);
+        let total_cost = 1 + map_bits.bits() + tree_bits.bits();
+        return SplitDistanceResult {
+            split: BlockSplit::single(1),
+            map,
+            map_bits,
+            tree_bits,
+            trees: vec![tree],
+            hists: vec![vec![0u32; alphabet]],
+            total_cost,
+        };
+    }
+
+    // Candidate 1: 1-block clustered across 4 distance contexts.
+    let single_candidate = {
+        let mut hists = vec![vec![0u32; alphabet]; 4];
+        for (&s, &c) in dist_syms.iter().zip(dist_ctxs) {
+            hists[usize::from(c)][usize::from(s)] += 1;
+        }
+        let (trees_h, map) = cluster_generic_histograms(&hists, alphabet, 4);
+        let map_bits = write_context_map_optimal(&map, trees_h.len());
+        let trees_cost: usize = trees_h.iter().map(|h| exact_tree_cost(h, 15)).sum();
+        let cost = 1 + map_bits.bits() + trees_cost;
+        (trees_h, map, map_bits, cost)
+    };
+
+    // Candidate 2: Multi-block distance split + cross-block 4-context clustering.
+    let split = split_symbols(
+        dist_syms,
+        alphabet,
+        plan.max_dist_types,
+        256,
+        32,
+        18.0,
+        130.0,
+        7.5,
+    );
+
+    let multi_candidate = if split.num_types > 1 {
+        let k = split.num_types;
+        let mut all_hists = vec![vec![0u32; alphabet]; k * 4];
+        let mut off = 0usize;
+        for (&t, &len) in split.types.iter().zip(&split.lengths) {
+            let base = usize::from(t) * 4;
+            for i in off..off + len {
+                let c = usize::from(dist_ctxs[i]);
+                let s = usize::from(dist_syms[i]);
+                all_hists[base + c][s] += 1;
+            }
+            off += len;
+        }
+        let (trees_h, map) =
+            cluster_generic_histograms(&all_hists, alphabet, plan.max_dist_trees);
+        let map_bits = write_context_map_optimal(&map, trees_h.len());
+        let trees_cost: usize = trees_h.iter().map(|h| exact_tree_cost(h, 15)).sum();
+        let cost = split.overhead_bits() + map_bits.bits() + trees_cost;
+        Some((split, trees_h, map, map_bits, cost))
+    } else {
+        None
+    };
+
+    let (win_split, win_hists, win_map, win_map_bits, win_cost) =
+        if let Some((sp, hists, map, map_bits, cost)) = multi_candidate {
+            if cost < single_candidate.3 {
+                (sp, hists, map, map_bits, cost)
+            } else {
+                (
+                    BlockSplit::single(total),
+                    single_candidate.0,
+                    single_candidate.1,
+                    single_candidate.2,
+                    single_candidate.3,
+                )
+            }
+        } else {
+            (
+                BlockSplit::single(total),
+                single_candidate.0,
+                single_candidate.1,
+                single_candidate.2,
+                single_candidate.3,
+            )
+        };
+
+    let mut tree_bits = Writer::default();
+    let mut trees = Vec::with_capacity(win_hists.len());
+    for h in &win_hists {
+        let cb = Codebook::new_rle_opt(h, 15);
+        cb.write(&mut tree_bits);
+        trees.push(cb);
+    }
+
+    SplitDistanceResult {
+        split: win_split,
+        map: win_map,
+        map_bits: win_map_bits,
+        tree_bits,
+        trees,
+        hists: win_hists,
+        total_cost: win_cost,
+    }
+}
+
+fn build_split_commands(
+    cmd_syms: &[u16],
+    plan: &Plan,
+) -> (BlockSplit, Vec<Codebook>, Vec<Vec<u32>>, Writer, usize) {
+    let mut split = split_symbols(
+        cmd_syms,
+        704,
+        plan.max_cmd_types,
+        256,
+        32,
+        20.0,
+        280.0,
+        8.0,
+    );
+    let hists = prune_command_split(&mut split, cmd_syms, 704);
+    let mut tree_bits = Writer::default();
+    let mut trees = Vec::with_capacity(hists.len());
+    let mut cost = split.overhead_bits();
+    for h in &hists {
+        let cb = Codebook::new_rle_opt(h, 15);
+        cost += cb.data_size(h);
+        let before = tree_bits.bits();
+        cb.write(&mut tree_bits);
+        cost += tree_bits.bits() - before;
+        trees.push(cb);
+    }
+    (split, trees, hists, tree_bits, cost)
+}
+
+fn hist_to_bit_costs_blended(
+    counts: &[u32],
+    widths: &[u8],
+    exact_weight: f32,
+    unseen_bias: f32,
+    unseen_cap: f32,
+) -> Vec<f32> {
+    let total: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+    let nz = counts.iter().filter(|&&c| c != 0).count();
+    if nz == 0 {
+        return vec![8.0; counts.len()];
+    }
+    if nz == 1 {
+        return counts
+            .iter()
+            .map(|&c| if c != 0 { 0.0 } else { unseen_cap.min(10.0) })
+            .collect();
+    }
+    let log_tot = (total as f32).log2();
+    let unseen = (log_tot + unseen_bias).min(unseen_cap);
+    let cont_w = 1.0 - exact_weight;
+    counts
+        .iter()
+        .zip(widths)
+        .map(|(&c, &w)| {
+            if c != 0 {
+                let cont = (log_tot - (c as f32).log2()).max(0.5);
+                if exact_weight > 0.0 && w != 0 {
+                    cont * cont_w + f32::from(w) * exact_weight
+                } else {
+                    cont
+                }
+            } else {
+                unseen
+            }
+        })
+        .collect()
+}
+
+fn hist_to_byte_costs_blended(counts: &[u32; 256], widths: &[u8], exact_weight: f32) -> [f32; 256] {
+    let total: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+    let nz = counts.iter().filter(|&&c| c != 0).count();
+    let mut out = [8.0f32; 256];
+    if nz == 0 {
+        return out;
+    }
+    if nz == 1 {
+        for (i, &c) in counts.iter().enumerate() {
+            out[i] = if c != 0 { 0.0 } else { 10.0 };
+        }
+        return out;
+    }
+    let log_tot = (total as f32).log2();
+    let unseen = (log_tot + 2.0).min(15.0);
+    let cont_w = 1.0 - exact_weight;
+    for (i, (&c, &w)) in counts.iter().zip(widths).enumerate() {
+        out[i] = if c != 0 {
+            let cont = (log_tot - (c as f32).log2()).max(0.5);
+            if exact_weight > 0.0 && w != 0 {
+                cont * cont_w + f32::from(w) * exact_weight
+            } else {
+                cont
+            }
+        } else {
+            unseen
+        };
+    }
+    out
+}
+
+fn write_split_block(
+    commands: &[Command],
+    input: &[u8],
+    size: usize,
+    last: bool,
+    plan: &Plan,
+) -> Writer {
+    let block_start = commands.first().map_or(0, |c| c.start);
+    encode_split_block(commands, input, block_start, size, last, plan, false, 0).0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_split_block(
+    commands: &[Command],
+    input: &[u8],
+    block_start: usize,
+    size: usize,
+    last: bool,
+    plan: &Plan,
+    want_model: bool,
+    pass_idx: usize,
+) -> (Writer, Option<BlockCostModel>) {
+    let mut writes = Vec::with_capacity(commands.len());
+    let mut cmd_syms = Vec::with_capacity(commands.len());
+    let mut total_lits = 0usize;
+    for cmd in commands {
+        let insert = insert_code(cmd.insert);
+        let copy = copy_code(cmd.length);
+        let symbol = format::command_symbol(insert, copy, cmd.short == Some(0));
+        writes.push((symbol, insert, copy));
+        cmd_syms.push(symbol as u16);
+        total_lits += cmd.insert;
+    }
+
+    let mut lit_syms = Vec::with_capacity(total_lits);
+    for cmd in commands {
+        if cmd.insert != 0 {
+            for &b in &input[cmd.start..cmd.start + cmd.insert] {
+                lit_syms.push(u16::from(b));
+            }
+        }
+    }
+
+    let (direct, postfix) = select_distance_params(commands, &writes, plan.context_models);
+    let direct_count = direct << postfix;
+    let dist_alphabet = 16 + direct_count + (48 << postfix);
+
+    let mut dist_codes: Vec<Option<DistanceCode>> = Vec::with_capacity(commands.len());
+    let mut dist_syms: Vec<u16> = Vec::new();
+    let mut dist_ctxs: Vec<u8> = Vec::new();
+    let mut dist_extra_bits = 0usize;
+    for (cmd, &(symbol, _, _)) in commands.iter().zip(&writes) {
+        if cmd.distance == 0 || symbol < 128 {
+            dist_codes.push(None);
+            continue;
+        }
+        let (code, extra, width) = if let Some(short) = cmd.short {
+            (short, 0, 0)
+        } else {
+            encode_distance_sym(cmd.distance, direct_count, postfix)
+        };
+        dist_syms.push(code as u16);
+        dist_ctxs.push(format::distance_context(cmd.length) as u8);
+        dist_extra_bits += usize::from(width);
+        dist_codes.push(Some((code, extra, width)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let (lit_res, (cmd_res, dist_res)) = rayon::join(
+        || build_split_literals(commands, input, &lit_syms, plan),
+        || {
+            rayon::join(
+                || build_split_commands(&cmd_syms, plan),
+                || build_split_distances(&dist_syms, &dist_ctxs, dist_alphabet, plan),
+            )
+        },
+    );
+    #[cfg(target_arch = "wasm32")]
+    let (lit_res, (cmd_res, dist_res)) = (
+        build_split_literals(commands, input, &lit_syms, plan),
+        (
+            build_split_commands(&cmd_syms, plan),
+            build_split_distances(&dist_syms, &dist_ctxs, dist_alphabet, plan),
+        ),
+    );
+
+    let (cmd_split, cmd_trees, cmd_hists, cmd_tree_bits, cmd_cost) = cmd_res;
+
+    let cost_model = if want_model {
+        // Build byte-offset segment maps for literals, commands, and distances.
+        let mut lit_segments = Vec::with_capacity(lit_res.split.types.len());
+        if lit_res.split.num_types <= 1 || total_lits == 0 {
+            lit_segments.push((0usize, 0u8));
+        } else {
+            let mut seg_idx = 0usize;
+            let mut seg_rem = lit_res.split.lengths[0];
+            lit_segments.push((0usize, lit_res.split.types[0]));
+            for cmd in commands {
+                for off in 0..cmd.insert {
+                    if seg_rem == 0 {
+                        seg_idx += 1;
+                        seg_rem = lit_res.split.lengths[seg_idx];
+                        lit_segments.push((
+                            (cmd.start + off).saturating_sub(block_start),
+                            lit_res.split.types[seg_idx],
+                        ));
+                    }
+                    seg_rem -= 1;
+                }
+            }
+        }
+
+        let mut cmd_segments = Vec::with_capacity(cmd_split.types.len());
+        if cmd_split.num_types <= 1 || commands.is_empty() {
+            cmd_segments.push((0usize, 0u8));
+        } else {
+            let mut seg_idx = 0usize;
+            let mut seg_rem = cmd_split.lengths[0];
+            cmd_segments.push((0usize, cmd_split.types[0]));
+            for cmd in commands {
+                if seg_rem == 0 {
+                    seg_idx += 1;
+                    seg_rem = cmd_split.lengths[seg_idx];
+                    cmd_segments.push((
+                        cmd.start.saturating_sub(block_start),
+                        cmd_split.types[seg_idx],
+                    ));
+                }
+                seg_rem -= 1;
+            }
+        }
+
+        let mut dist_segments = Vec::with_capacity(dist_res.split.types.len());
+        if dist_res.split.num_types <= 1 || dist_syms.is_empty() {
+            dist_segments.push((0usize, 0u8));
+        } else {
+            let mut seg_idx = 0usize;
+            let mut seg_rem = dist_res.split.lengths[0];
+            dist_segments.push((0usize, dist_res.split.types[0]));
+            for (cmd, opt_d) in commands.iter().zip(&dist_codes) {
+                if opt_d.is_some() {
+                    if seg_rem == 0 {
+                        seg_idx += 1;
+                        seg_rem = dist_res.split.lengths[seg_idx];
+                        dist_segments.push((
+                            (cmd.start + cmd.insert).saturating_sub(block_start),
+                            dist_res.split.types[seg_idx],
+                        ));
+                    }
+                    seg_rem -= 1;
+                }
+            }
+        }
+
+        let exact_w = match pass_idx {
+            0 => 0.0f32,
+            1 => 0.5f32,
+            _ => 0.75f32,
+        };
+        let lit_costs: Vec<[f32; 256]> = lit_res
+            .hists
+            .iter()
+            .zip(&lit_res.trees)
+            .map(|(h, t)| hist_to_byte_costs_blended(h, t.widths(), exact_w))
+            .collect();
+        let cmd_unseen_bias = if pass_idx == 0 { 0.0 } else { 1.0 };
+        let cmd_unseen_cap = if pass_idx == 0 { 12.5 } else { 14.5 };
+        let cmd_costs: Vec<[f32; 704]> = cmd_hists
+            .iter()
+            .zip(&cmd_trees)
+            .map(|(h, t)| {
+                let v = hist_to_bit_costs_blended(h, t.widths(), exact_w, cmd_unseen_bias, cmd_unseen_cap);
+                let mut arr = [12.0f32; 704];
+                arr.copy_from_slice(&v);
+                arr
+            })
+            .collect();
+        let dist_costs: Vec<Vec<f32>> = dist_res
+            .hists
+            .iter()
+            .zip(&dist_res.trees)
+            .map(|(h, t)| hist_to_bit_costs_blended(h, t.widths(), exact_w, 1.5, 15.0))
+            .collect();
+
+        Some(BlockCostModel {
+            lit_segments,
+            lit_modes: lit_res.modes.clone(),
+            lit_map: lit_res.map.clone(),
+            lit_costs,
+            cmd_segments,
+            cmd_costs,
+            direct,
+            postfix,
+            dist_segments,
+            dist_map: dist_res.map.clone(),
+            dist_costs,
+        })
+    } else {
+        None
+    };
+
+    let est_bytes = (lit_res.total_cost + cmd_cost + dist_res.total_cost + dist_extra_bits) / 8 + 128;
+    let mut bits = Writer::with_capacity(est_bytes);
+    format::write_meta(&mut bits, size, last, false);
+
+    let mut lit_enc = lit_res.split.start_encoding(&mut bits);
+    let mut cmd_enc = cmd_split.start_encoding(&mut bits);
+    let mut dist_enc = dist_res.split.start_encoding(&mut bits);
+
+    bits.put(u32::from(postfix), 2);
+    bits.put(direct as u32, 4);
+    for &m in &lit_res.modes {
+        bits.put(u32::from(m), 2);
+    }
+    bits.append(lit_res.map_bits);
+    bits.append(dist_res.map_bits);
+    bits.append(lit_res.tree_bits);
+    bits.append(cmd_tree_bits);
+    bits.append(dist_res.tree_bits);
+
+    let single_lit_tree = lit_res.trees.len() == 1;
+    let single_lit_block = lit_res.split.num_types == 1;
+    let single_cmd_block = cmd_split.num_types == 1;
+    let single_dist_block = dist_res.split.num_types == 1;
+
+    for (i, (cmd, &(symbol, insert, copy))) in commands.iter().zip(&writes).enumerate() {
+        let cb_idx = if single_cmd_block {
+            0
+        } else {
+            cmd_enc.next_type(&mut bits)
+        };
+        cmd_trees[cb_idx].put(&mut bits, symbol);
+        bits.put(
+            (cmd.insert - INSERT_BASE[insert]) as u32,
+            INSERT_BITS[insert],
+        );
+        bits.put((cmd.length - COPY_BASE[copy]) as u32, COPY_BITS[copy]);
+        if cmd.insert != 0 {
+            if single_lit_tree && single_lit_block {
+                let tree = &lit_res.trees[0];
+                for &b in &input[cmd.start..cmd.start + cmd.insert] {
+                    tree.put(&mut bits, usize::from(b));
+                }
+            } else if single_lit_block {
+                let mode = lit_res.modes[0];
+                let mut prev = byte_before(input, cmd.start, 1);
+                let mut earlier = byte_before(input, cmd.start, 2);
+                for &b in &input[cmd.start..cmd.start + cmd.insert] {
+                    let id = context(mode, prev, earlier);
+                    lit_res.trees[usize::from(lit_res.map[id])].put(&mut bits, usize::from(b));
+                    earlier = prev;
+                    prev = b;
+                }
+            } else {
+                let mut prev = byte_before(input, cmd.start, 1);
+                let mut earlier = byte_before(input, cmd.start, 2);
+                for &b in &input[cmd.start..cmd.start + cmd.insert] {
+                    let ltype = lit_enc.next_type(&mut bits);
+                    let id = ltype * 64 + context(lit_res.modes[ltype], prev, earlier);
+                    lit_res.trees[usize::from(lit_res.map[id])].put(&mut bits, usize::from(b));
+                    earlier = prev;
+                    prev = b;
+                }
+            }
+        }
+        if let Some((code, extra, width)) = dist_codes[i] {
+            let dtype = if single_dist_block {
+                0
+            } else {
+                dist_enc.next_type(&mut bits)
+            };
+            let ctx = dtype * 4 + format::distance_context(cmd.length);
+            let group = usize::from(dist_res.map[ctx]);
+            dist_res.trees[group].put(&mut bits, code);
+            bits.put(extra, width);
+        }
+    }
+    (bits, cost_model)
 }

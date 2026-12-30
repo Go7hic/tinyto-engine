@@ -3,6 +3,7 @@
 pub(super) mod decoder;
 mod fse;
 mod literals;
+mod opt;
 
 use super::{framing::MAX_BLOCK_SIZE as MAX_BLOCK, Effort, FrameHeader};
 const NO_POSITION: u32 = u32::MAX;
@@ -25,11 +26,39 @@ pub(super) fn encode(
     input: &[u8],
     effort: Effort,
 ) -> Option<Vec<u8>> {
-    let (history, probes, lazy_limit) = match effort {
-        Effort::Fast => (1024 << 10, 2, 16),
-        Effort::Smart => (2048 << 10, 8, 48),
-        Effort::Archive => (4096 << 10, 16, 48),
-    };
+    match effort {
+        Effort::Smart => {
+            let cfg = opt::OptConfig {
+                history: 4 << 20,
+                bt_depth: 96,
+                warmup_depth: 32,
+                sufficient_len: 512,
+                max_sub_len: 56,
+                dp_passes: 3,
+                split_depth: 2,
+                split_candidates: 2,
+                reparse_splits_passes: 1,
+            };
+            return opt::encode_frame_opt(source, header, input, cfg, source.len()).ok();
+        }
+        Effort::Archive => {
+            let cfg = opt::OptConfig {
+                history: 8 << 20,
+                bt_depth: 384,
+                warmup_depth: 128,
+                sufficient_len: 1024,
+                max_sub_len: 80,
+                dp_passes: 4,
+                split_depth: 3,
+                split_candidates: 4,
+                reparse_splits_passes: 2,
+            };
+            return opt::encode_frame_opt(source, header, input, cfg, source.len()).ok();
+        }
+        Effort::Fast => {}
+    }
+
+    let (history, probes, lazy_limit) = (1024 << 10, 2, 16);
     let search = Search {
         history,
         probes,

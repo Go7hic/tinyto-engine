@@ -346,4 +346,77 @@ mod tests {
             .expect("must reject decoded size over MAX_DECODED_BYTES");
         assert!(err.to_string().contains("recompression limit"), "{err}");
     }
+
+    #[test]
+    fn optimal_encoder_handles_edge_cases_and_window_caps() {
+        use std::io::Write as _;
+        // Tiny payloads (0..=64 bytes), pure RLE, incompressible random, and heterogeneous blocks.
+        let mut rng = 0x9e37_79b9u32;
+        let mut next_u8 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            (rng >> 24) as u8
+        };
+
+        for len in [0usize, 1, 2, 3, 4, 7, 15, 31, 32, 64, 1024] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 7) as u8).collect();
+            let zst = make_zst(&data, 1, true, true);
+            for effort in [Effort::Fast, Effort::Smart, Effort::Archive] {
+                if let Some(rec) = recompress(&zst, effort).unwrap() {
+                    assert!(rec.bytes.len() < zst.len());
+                    assert_eq!(zstd::stream::decode_all(&rec.bytes[..]).unwrap(), data);
+                }
+            }
+        }
+
+        // Heterogeneous multi-block payload: text + zeros + structured binary + random tail.
+        let mut mixed = Vec::with_capacity(300_000);
+        for i in 0..2_000 {
+            writeln!(
+                &mut mixed,
+                "entry={i:04} module=tinyzstd::opt status=ok ratio={}",
+                i % 37
+            )
+            .unwrap();
+        }
+        mixed.resize(mixed.len() + 40_000, 0x00);
+        for i in 0..60_000usize {
+            let word = ((i / 4) % 97) as u32 * 0x0104_0201;
+            mixed.push((word >> ((i % 4) * 8)) as u8);
+        }
+        for _ in 0..40_000 {
+            mixed.push(next_u8());
+        }
+        for i in 0..2_000 {
+            writeln!(&mut mixed, "tail_row={i:04} kind=verify ok=true").unwrap();
+        }
+
+        // Test both normal window and tight 4 KiB window cap.
+        for window_log in [None, Some(12u32)] {
+            let mut comp = zstd::bulk::Compressor::new(1).unwrap();
+            comp.set_parameter(CParameter::ChecksumFlag(true)).unwrap();
+            comp.set_parameter(CParameter::ContentSizeFlag(true))
+                .unwrap();
+            if let Some(wlog) = window_log {
+                comp.set_parameter(CParameter::WindowLog(wlog)).unwrap();
+            }
+            let zst = comp.compress(&mixed).unwrap();
+            let orig_hdr = FrameHeader::read(&zst).unwrap();
+            for effort in [Effort::Fast, Effort::Smart, Effort::Archive] {
+                let rec = recompress(&zst, effort).unwrap();
+                if effort != Effort::Fast {
+                    assert!(rec.is_some(), "expected {effort:?} to beat zstd level 1 (wlog={window_log:?})");
+                }
+                if let Some(rec) = rec {
+                    assert!(rec.bytes.len() < zst.len());
+                    let new_hdr = FrameHeader::read(&rec.bytes).unwrap();
+                    assert!(new_hdr.window <= orig_hdr.window);
+                    assert_eq!(new_hdr.size, orig_hdr.size);
+                    assert_eq!(new_hdr.checksum, orig_hdr.checksum);
+                    assert_eq!(zstd::stream::decode_all(&rec.bytes[..]).unwrap(), mixed);
+                }
+            }
+        }
+    }
 }

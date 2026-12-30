@@ -382,23 +382,9 @@ fn chroma_at_luma_qp(config: &EncodeConfig, stats: ContentStats, high_res: bool)
 }
 
 fn offsets_for_qp(config: &EncodeConfig, stats: ContentStats, high_res: bool, qp: u8) -> (i8, i8) {
-    let chroma = config.chroma_qp_offset.unwrap_or_else(|| {
-        if chroma_at_luma_qp(config, stats, high_res) {
-            0
-        } else if stats.content_profile == ContentProfile::SmoothBokeh
-            && !high_res
-            && config.preset != Preset::Fast
-        {
-            -3
-        } else if high_res
-            && stats.content_profile == ContentProfile::HighTexture
-            && (24..=26).contains(&qp)
-        {
-            -5
-        } else {
-            auto_chroma_qp_offset(qp)
-        }
-    });
+    let chroma = config
+        .chroma_qp_offset
+        .unwrap_or_else(|| auto_chroma_qp_offset(qp));
     let idr = config.idr_qp_offset.unwrap_or_else(|| {
         if adaptive_rate(config) && !high_res && stats.content_profile == ContentProfile::HighTexture {
             // Dense texture in the opening picture is mostly re-coded by
@@ -1050,22 +1036,22 @@ mod classification_tests {
         };
         assert_eq!(offsets_for_qp(&cfg, stats, false, 25), (0, -3));
         assert!(chroma_at_luma_qp(&cfg, stats, false));
-        assert_eq!(offsets_for_qp(&cfg, stats, true, 25).0, -5);
+        assert_eq!(offsets_for_qp(&cfg, stats, true, 25).0, 0);
         assert!(!chroma_at_luma_qp(&cfg, stats, true));
         stats.content_profile = ContentProfile::HighTexture;
         stats.temporal_sad = 2.0;
         assert_eq!(offsets_for_qp(&cfg, stats, true, 26), (0, -8));
         assert_eq!(offsets_for_qp(&cfg, stats, false, 25), (0, -2));
         stats.content_profile = ContentProfile::SmoothBokeh;
-        assert_eq!(offsets_for_qp(&cfg, stats, false, 25), (-3, 0));
+        assert_eq!(offsets_for_qp(&cfg, stats, false, 25), (0, 0));
         assert!(!chroma_at_luma_qp(&cfg, stats, false));
         stats.content_profile = ContentProfile::HighTexture;
         cfg.max_output_bytes = Some(50_000);
-        assert_eq!(offsets_for_qp(&cfg, stats, true, 26), (-5, -8));
+        assert_eq!(offsets_for_qp(&cfg, stats, true, 26), (0, -8));
         assert!(!chroma_at_luma_qp(&cfg, stats, true));
         cfg.max_output_bytes = None;
         cfg.qp = Some(26);
-        assert_eq!(offsets_for_qp(&cfg, stats, true, 26).0, -5);
+        assert_eq!(offsets_for_qp(&cfg, stats, true, 26).0, 0);
         cfg.qp = None;
         cfg.chroma_qp_offset = Some(-2);
         assert_eq!(offsets_for_qp(&cfg, stats, true, 26), (-2, -8));

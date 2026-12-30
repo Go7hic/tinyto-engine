@@ -12176,6 +12176,24 @@ fn texture_qp_setting(role: u8) -> Option<(u32, u8)> {
 }
 
 fn rd_weight_percent(role: u8) -> Option<i64> {
+    let per_role = crate::scoped_once!(Option<[i64; 4]>, || {
+        let value = crate::preset::tuning_var("R496_ROLE_RD_WEIGHT").ok()?;
+        let mut fields = value.split(',');
+        let idr = fields.next()?.parse::<i64>().ok()?.clamp(2, 300);
+        let anchor = fields.next()?.parse::<i64>().ok()?.clamp(2, 300);
+        let retained = fields.next()?.parse::<i64>().ok()?.clamp(2, 300);
+        let leaf = fields.next()?.parse::<i64>().ok()?.clamp(2, 300);
+        Some([idr, anchor, retained, leaf])
+    });
+    if let Some(weights) = per_role {
+        return match role {
+            1 => Some(weights[0]),
+            2 => Some(weights[1]),
+            4 => Some(weights[2]),
+            8 => Some(weights[3]),
+            _ => None,
+        };
+    }
     let (rate, roles) = (crate::scoped_once!(Option<(i64, u8)>, || {
         let value = crate::preset::tuning_var("R124_RD_WEIGHT").ok()?;
         let (rate, roles) = value.split_once(',')?;
@@ -12303,5 +12321,83 @@ mod community_tests {
         for (i, (s, p)) in serial.1.iter().zip(&parallel.1).enumerate() {
             assert_eq!(s, p, "WPP frame {i} bitstream mismatch between serial and 4-worker parallel");
         }
+    }
+
+    #[test]
+    fn role_rd_weight_and_ctu64_wpp_are_deterministic() {
+        let mut map = HashMap::new();
+        map.insert("R496_ROLE_RD_WEIGHT".to_string(), "7,6,8,10".to_string());
+        let table = crate::preset::TuningTable::from_map(map);
+        {
+            let _scope = crate::preset::enter_tuning_scope(Some(table));
+            assert_eq!(rd_weight_percent(1), Some(7));
+            assert_eq!(rd_weight_percent(2), Some(6));
+            assert_eq!(rd_weight_percent(4), Some(8));
+            assert_eq!(rd_weight_percent(8), Some(10));
+        }
+
+        let width = 320usize;
+        let height = 208usize; // non-multiple of 64 (208 % 64 == 16)
+        let make_frame = |shift: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let mut y = vec![0u8; width * height];
+            for row in 0..height {
+                for col in 0..width {
+                    let v = ((col + shift * 2) * 7 + (row + shift * 3) * 5) % 219 + 16;
+                    y[row * width + col] = v as u8;
+                }
+            }
+            let cb = vec![122u8; (width / 2) * (height / 2)];
+            let cr = vec![134u8; (width / 2) * (height / 2)];
+            (y, cb, cr)
+        };
+        let frames: Vec<_> = (0..4).map(make_frame).collect();
+        let encode_with = |wpp_mode: &str| {
+            let mut m = HashMap::new();
+            m.insert("R494_WPP".to_string(), wpp_mode.to_string());
+            m.insert("R250_CTU".to_string(), "64".to_string());
+            m.insert("R496_ROLE_RD_WEIGHT".to_string(), "7,6,8,10".to_string());
+            m.insert("R493_PSY_RD".to_string(), "44".to_string());
+            m.insert("R118_FLAT_QP".to_string(), "1".to_string());
+            m.insert("R251_FULL_SAO".to_string(), "15,100,200,both".to_string());
+            let _scope = crate::preset::enter_tuning_scope(Some(crate::preset::TuningTable::from_map(m)));
+            let mut enc = crate::heic::VideoPictures::new(
+                width as u32,
+                height as u32,
+                DEFAULT_COLOR,
+                26,
+                crate::heic::AdaptiveOptions {
+                    sao: true,
+                    adaptive_qp: true,
+                    ..crate::heic::AdaptiveOptions::default()
+                },
+            )
+            .unwrap();
+            let cfg = enc.configuration().to_vec();
+            let mut samples = Vec::new();
+            let p0 = [frames[0].0.as_slice(), frames[0].1.as_slice(), frames[0].2.as_slice()];
+            samples.push(enc.encode_idr(p0).unwrap());
+            for (idx, f) in frames[1..].iter().enumerate() {
+                let prev = [
+                    frames[idx].0.as_slice(),
+                    frames[idx].1.as_slice(),
+                    frames[idx].2.as_slice(),
+                ];
+                let cur = [f.0.as_slice(), f.1.as_slice(), f.2.as_slice()];
+                let poc = NonZeroU8::new((idx + 1) as u8).unwrap();
+                if let Some(changed) = enc.encode_changed(cur, prev, poc, false).unwrap() {
+                    match changed {
+                        crate::heic::ChangedPicture::Predicted { sample, .. }
+                        | crate::heic::ChangedPicture::MotionReference(sample) => {
+                            samples.push(sample);
+                        }
+                    }
+                }
+            }
+            (cfg, samples)
+        };
+        let serial = encode_with("serial");
+        let parallel = encode_with("4");
+        assert_eq!(serial.0, parallel.0, "CTU64 WPP config mismatch");
+        assert_eq!(serial.1, parallel.1, "CTU64 WPP bitstream mismatch");
     }
 }

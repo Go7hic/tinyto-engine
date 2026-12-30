@@ -5,7 +5,7 @@ mod entropy;
 pub(super) mod repack;
 mod search;
 
-use super::{pixels::Plane, Context, Quant, COEFF_DEFAULT, COEFF_UPDATE};
+use super::{pixels::Plane, Context, Quant, AC_QUANT, COEFF_DEFAULT, COEFF_UPDATE};
 use crate::{alpha, riff, EncodeError, MAX_PIXELS};
 use color::Source;
 use entropy::{coefficients, Probabilities, Rate, Writer, COEFF_SIZE};
@@ -52,17 +52,17 @@ impl Default for LossyOptions {
     fn default() -> Self {
         Self {
             quantizer: 16,
-            adaptation: 8,
+            adaptation: 12,
             chroma_delta: -4,
             luma_dc_delta: -3,
             sharp_chroma: 4,
-            lightness: 100,
+            lightness: 0,
             filter_level: 6,
             rate_bias: 100,
-            deadzone: 65,
-            chroma_weight: 165,
+            deadzone: 55,
+            chroma_weight: 210,
             filter_shape: 0,
-            filter_sharpness: 0,
+            filter_sharpness: 1,
             refinement: 0,
             texture_bias: 0,
             mode_bias: 100,
@@ -113,10 +113,11 @@ pub fn encode_lossy(
         options.lightness,
     );
     let codec = Encoder::new(&src, options);
-    let initial = codec.search(&COEFF_DEFAULT)?;
+    let initial = codec.search(&COEFF_DEFAULT, None)?;
     let probability = codec.rate.train(&codec.counts(&initial), &COEFF_DEFAULT);
+    let skip_prob = skip_probability_of(&initial);
     drop(initial);
-    let blocks = codec.search(&probability)?;
+    let blocks = codec.search(&probability, skip_prob)?;
     let probability = codec.rate.train(&codec.counts(&blocks), &COEFF_DEFAULT);
     let alpha = src
         .alpha
@@ -125,6 +126,15 @@ pub fn encode_lossy(
         .then(|| alpha::encode_vp8_alpha(&src.alpha, dims.0, dims.1));
     let bitstream = codec.encode(&blocks, &probability)?;
     Ok(container(width, height, alpha.as_deref(), &bitstream))
+}
+
+fn skip_probability_of(blocks: &[Block]) -> Option<u8> {
+    let skip = blocks.iter().filter(|b| b.skip()).count();
+    if skip == 0 {
+        None
+    } else {
+        Some(((blocks.len() - skip) * 256 / blocks.len()).clamp(1, 255) as u8)
+    }
 }
 
 fn container(width: u32, height: u32, alpha: Option<&[u8]>, bitstream: &[u8]) -> Vec<u8> {
@@ -155,10 +165,14 @@ struct Encoder<'a> {
     options: LossyOptions,
     rate: Rate,
     weights: Vec<f32>,
+    u_weights: Vec<f32>,
+    v_weights: Vec<f32>,
     cols: usize,
     rows: usize,
+    segmented: bool,
     segment: Vec<usize>,
     levels: [u8; 4],
+    filter_levels: [u8; 4],
     segmentation: [u8; 3],
 }
 
@@ -166,30 +180,24 @@ impl<'a> Encoder<'a> {
     fn new(source: &'a Source, options: LossyOptions) -> Self {
         let cols = source.width.div_ceil(16);
         let rows = source.height.div_ceil(16);
-        let weights = source
-            .alpha
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                let (x, y) = (i % source.width, i / source.width);
-                let light = i32::from(source.y[i]);
-                let change = (light - i32::from(source.y[i - usize::from(x > 0)])).abs()
-                    + (light - i32::from(source.y[i - usize::from(y > 0) * source.width])).abs();
-                let activity = (change as f32 / 38.0).min(2.2) - 0.2;
-                (0.025 + 0.975 * (f32::from(v) / 255.0).powi(2))
-                    * (1.0 + 0.009 * f32::from(options.texture_bias) * activity).clamp(0.24, 3.0)
-            })
-            .collect();
-        let levels = std::array::from_fn(|i| {
-            options
-                .quantizer
-                .saturating_sub(((u32::from(options.adaptation) * i as u32 + 1) / 3) as u8)
-        });
-        let segment = if options.adaptation != 0 {
-            segment_classes(source, cols, rows, options.refinement)
+        let weights = ssim_pixel_weights(source, options.texture_bias);
+        let u_weights = ssim_chroma_weights(&source.u, &source.uv_weight, source.width.div_ceil(2), source.height.div_ceil(2), 1.18);
+        let v_weights = ssim_chroma_weights(&source.v, &source.uv_weight, source.width.div_ceil(2), source.height.div_ceil(2), 0.96);
+        let (segment, levels) = if options.adaptation != 0 && cols * rows >= 4 {
+            sns_segments(source, cols, rows, options.quantizer, options.adaptation)
         } else {
-            vec![0; cols * rows]
+            (vec![0; cols * rows], [options.quantizer; 4])
         };
+        let segmented = options.adaptation != 0 && levels.iter().any(|&q| q != levels[0]);
+        let filter_levels = std::array::from_fn(|i| {
+            if options.filter_level == 0 {
+                0
+            } else {
+                let scale = f32::from(options.filter_level) / 6.0;
+                let ac = AC_QUANT[usize::from(levels[i])] as f32;
+                ((ac * 0.30 * scale).round() as i32).clamp(1, 63) as u8
+            }
+        });
         let mut counts = [0; 4];
         for &class in &segment {
             counts[class] += 1;
@@ -212,10 +220,14 @@ impl<'a> Encoder<'a> {
             options,
             rate: Rate::new(),
             weights,
+            u_weights,
+            v_weights,
             cols,
             rows,
+            segmented,
             segment,
             levels,
+            filter_levels,
             segmentation,
         }
     }
@@ -226,14 +238,18 @@ impl<'a> Encoder<'a> {
             [
                 i32::from(self.options.luma_dc_delta),
                 i32::from(self.options.luma_dc_delta),
-                0,
-                -3,
+                -4,
+                -6,
                 i32::from(self.options.chroma_delta),
             ],
         )
     }
 
-    fn search(&self, probabilities: &Probabilities) -> Result<Vec<Block>, EncodeError> {
+    fn search(
+        &self,
+        probabilities: &Probabilities,
+        skip_probability: Option<u8>,
+    ) -> Result<Vec<Block>, EncodeError> {
         let alloc =
             |side| Plane::new(self.cols * side, self.rows * side).ok_or(EncodeError::ResourceLimit);
         let mut y = alloc(16)?;
@@ -247,7 +263,11 @@ impl<'a> Encoder<'a> {
         for row in 0..self.rows {
             let mut left = Context::default();
             for (col, above) in above.iter_mut().enumerate() {
-                let segment = self.segment[row * self.cols + col];
+                let segment = if self.segmented {
+                    self.segment[row * self.cols + col]
+                } else {
+                    0
+                };
                 let quant = self.quant(segment);
                 let lambda = (quant.y[1] * quant.y[1]) as f32 / 52.0
                     * f32::from(self.options.rate_bias)
@@ -259,10 +279,13 @@ impl<'a> Encoder<'a> {
                     deadzone: f32::from(self.options.deadzone) * 0.01,
                     mode_bias: f32::from(self.options.mode_bias) * 0.01,
                     chroma_weight: f32::from(self.options.chroma_weight) * 0.01,
+                    skip_probability,
                 };
                 let block = search.choose(
                     self.source,
                     &self.weights,
+                    &self.u_weights,
+                    &self.v_weights,
                     [&mut y, &mut u, &mut v],
                     col * 16,
                     row * 16,
@@ -302,43 +325,38 @@ impl<'a> Encoder<'a> {
         blocks: &[Block],
         probabilities: &Probabilities,
     ) -> Result<Vec<u8>, EncodeError> {
-        let skip = blocks.iter().filter(|b| b.skip()).count();
-        let skip_probability = ((blocks.len() - skip) * 256 / blocks.len()).clamp(1, 255) as u8;
+        let skip_probability = skip_probability_of(blocks);
         let mut flags = Writer::new();
         flags.value(0, 2); // BT.601 space with legal-range clipping.
-        let segmented = self.options.adaptation != 0;
+        let segmented = self.segmented;
         flags.bit(128, segmented);
         if segmented {
             flags.value(0b111, 3); // Segment map and absolute segment values.
             for q in self.levels {
                 flags.delta(i32::from(q), 7);
             }
-            let scales = match self.options.filter_shape {
-                0 => [4, 3, 2, 1],
-                1 => [4; 4],
-                2 => [1, 4, 4, 1],
-                3 => [1, 3, 4, 2],
-                4 => [0, 1, 3, 4],
-                _ => [1, 1, 2, 4],
-            };
-            for scale in scales {
-                let level = u32::from(self.options.filter_level);
-                flags.delta(((level * scale + 2) / 4) as i32, 6);
+            for f in self.filter_levels {
+                flags.delta(i32::from(f), 6);
             }
             for p in self.segmentation {
                 flags.bit(128, true);
                 flags.value(u32::from(p), 8);
             }
         }
+        let header_filter = if segmented {
+            self.filter_levels.into_iter().max().unwrap_or(0)
+        } else {
+            self.filter_levels[0]
+        };
         flags.bit(128, self.options.simple_filter);
-        flags.value(u32::from(self.options.filter_level), 6);
+        flags.value(u32::from(header_filter), 6);
         flags.value(u32::from(self.options.filter_sharpness), 3);
         flags.value(0, 3); // No filter deltas. One token partition.
-        flags.value(u32::from(self.options.quantizer), 7);
+        flags.value(u32::from(self.levels[0]), 7);
         flags.delta(i32::from(self.options.luma_dc_delta), 4);
         flags.delta(i32::from(self.options.luma_dc_delta), 4);
-        flags.bit(128, false);
-        flags.delta(-3, 4);
+        flags.delta(-4, 4);
+        flags.delta(-6, 4);
         flags.delta(i32::from(self.options.chroma_delta), 4);
         flags.bit(128, false); // Progressive entropy refresh is irrelevant for a still.
         for (i, &p) in probabilities.iter().enumerate() {
@@ -347,8 +365,12 @@ impl<'a> Encoder<'a> {
                 flags.value(u32::from(p), 8);
             }
         }
-        flags.bit(128, true);
-        flags.value(u32::from(skip_probability), 8);
+        if let Some(p) = skip_probability {
+            flags.bit(128, true);
+            flags.value(u32::from(p), 8);
+        } else {
+            flags.bit(128, false);
+        }
         let stream = std::cell::RefCell::new(Writer::new());
         let mut above: Vec<_> = (0..self.cols).map(|_| Context::default()).collect();
         for row in blocks.chunks_exact(self.cols) {
@@ -362,7 +384,9 @@ impl<'a> Encoder<'a> {
                         block.segment % 2 == 1,
                     );
                 }
-                flags.bit(skip_probability, block.skip());
+                if let Some(p) = skip_probability {
+                    flags.bit(p, block.skip());
+                }
                 modes(block, above, &mut left, |p, value| flags.bit(p, value));
                 residuals(
                     block,
@@ -463,64 +487,204 @@ fn residuals(
     }
 }
 
-fn segment_classes(source: &Source, cols: usize, rows: usize, strategy: u8) -> Vec<usize> {
-    let mut activity = Vec::with_capacity(cols * rows);
-    for row in 0..rows {
-        for col in 0..cols {
-            let mut sum = 0u32;
-            let mut coverage = 0u32;
-            let mut curvature = 0u32;
-            for y in (row * 16)..((row + 1) * 16).min(source.height) {
-                for x in (col * 16)..((col + 1) * 16).min(source.width) {
-                    let at = y * source.width + x;
-                    let a = u32::from(source.alpha[at]);
-                    let value = i32::from(source.y[at]);
-                    let dx = (value - i32::from(source.y[at - usize::from(x > 0)])).unsigned_abs();
-                    let dy = (value - i32::from(source.y[at - usize::from(y > 0) * source.width]))
-                        .unsigned_abs();
-                    let right = i32::from(source.y[at + usize::from(x + 1 < source.width)]);
-                    let down =
-                        i32::from(source.y[at + usize::from(y + 1 < source.height) * source.width]);
-                    let l = i32::from(source.y[at - usize::from(x > 0)]);
-                    let t = i32::from(source.y[at - usize::from(y > 0) * source.width]);
-                    curvature += a * (4 * value - l - t - right - down).unsigned_abs();
-                    sum += a * (dx + dy);
-                    coverage += a;
-                }
-            }
-            let metric = if coverage == 0 {
-                0.0
-            } else {
-                let gradient = sum as f32 / coverage as f32;
-                let bend = curvature as f32 / coverage as f32;
-                match strategy {
-                    1 if gradient > 0.6 => 25.0 / (1.0 + gradient),
-                    2 => gradient / (1.0 + bend * 0.4),
-                    3 => (gradient + 0.25) / (1.0 + bend * 0.65),
-                    _ => gradient,
-                }
-            };
-            activity.push(metric);
+fn plane_block4_variance(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+) -> f32 {
+    let mut sum = 0.0f32;
+    let mut sum2 = 0.0f32;
+    for dy in 0..4 {
+        let y = (y0 + dy).min(height - 1);
+        let row = y * width;
+        for dx in 0..4 {
+            let x = (x0 + dx).min(width - 1);
+            let v = f32::from(data[row + x]);
+            sum += v;
+            sum2 += v * v;
         }
     }
-    let mut sorted = activity.clone();
-    sorted.sort_unstable_by(f32::total_cmp);
-    let thresholds = [
-        sorted[sorted.len() / 4],
-        sorted[sorted.len() / 2],
-        sorted[3 * sorted.len() / 4],
-    ];
-    activity
-        .into_iter()
-        .map(|value| match strategy {
-            4 => 3 * usize::from(value > thresholds[1]),
-            5 => 3 * usize::from(value > thresholds[2]),
-            6 => 3 * usize::from(value > thresholds[0]),
-            7 => 2 * usize::from(value > thresholds[0]) + usize::from(value > thresholds[2]),
-            8 => usize::from(value > thresholds[0]) + 2 * usize::from(value > thresholds[1]),
-            _ => thresholds.partition_point(|&threshold| value > threshold),
+    (sum2 - sum * sum * (1.0 / 16.0)).max(0.0) * (1.0 / 16.0)
+}
+
+fn block4_variance(source: &Source, x0: usize, y0: usize) -> f32 {
+    plane_block4_variance(&source.y, source.width, source.height, x0, y0)
+}
+
+/// Per-pixel SSIM-sensitivity weight for chroma planes, protecting flat chroma
+/// gradients (which dominate RGB B/R SSIM) and weighting U vs V by BT.601 RGB gain.
+fn ssim_chroma_weights(
+    plane: &[u8],
+    alpha_weight: &[f32],
+    cw: usize,
+    ch: usize,
+    channel_gain: f32,
+) -> Vec<f32> {
+    let bw = cw.div_ceil(4);
+    let bh = ch.div_ceil(4);
+    let mut block_w = vec![1.0f32; bw * bh];
+    let mut mean_w = 0.0f32;
+    for by in 0..bh {
+        for bx in 0..bw {
+            let var = plane_block4_variance(plane, cw, ch, bx * 4, by * 4);
+            let w = (var + 14.0).powf(-0.22);
+            block_w[by * bw + bx] = w;
+            mean_w += w;
+        }
+    }
+    let inv_mean = if mean_w > 0.0 {
+        (bw * bh) as f32 / mean_w
+    } else {
+        1.0
+    };
+    for w in &mut block_w {
+        *w = (*w * inv_mean).clamp(0.55, 2.10) * channel_gain;
+    }
+    alpha_weight
+        .iter()
+        .enumerate()
+        .map(|(i, &aw)| {
+            let (x, y) = (i % cw, i / cw);
+            aw * block_w[(y / 4) * bw + (x / 4)]
         })
         .collect()
+}
+
+/// Per-pixel SSIM-sensitivity weight for luma: gently weights low-variance 4x4
+/// blocks across the frame (sweet spot between PSNR and SSIM).
+fn ssim_pixel_weights(source: &Source, texture_bias: i8) -> Vec<f32> {
+    let bw = source.width.div_ceil(4);
+    let bh = source.height.div_ceil(4);
+    let mut block_w = vec![1.0f32; bw * bh];
+    let mut mean_w = 0.0f32;
+    for by in 0..bh {
+        for bx in 0..bw {
+            let var = block4_variance(source, bx * 4, by * 4);
+            let w = (var + 58.5).powf(-0.17);
+            block_w[by * bw + bx] = w;
+            mean_w += w;
+        }
+    }
+    let inv_mean = if mean_w > 0.0 {
+        (bw * bh) as f32 / mean_w
+    } else {
+        1.0
+    };
+    for w in &mut block_w {
+        *w = (*w * inv_mean).clamp(0.55, 1.85);
+    }
+    source
+        .alpha
+        .iter()
+        .enumerate()
+        .map(|(i, &a)| {
+            let (x, y) = (i % source.width, i / source.width);
+            let base = block_w[(y / 4) * bw + (x / 4)];
+            let alpha_w = 0.025 + 0.975 * (f32::from(a) / 255.0).powi(2);
+            if texture_bias == 0 {
+                alpha_w * base
+            } else {
+                let light = i32::from(source.y[i]);
+                let change = (light - i32::from(source.y[i - usize::from(x > 0)])).abs()
+                    + (light - i32::from(source.y[i - usize::from(y > 0) * source.width])).abs();
+                let activity = (change as f32 / 38.0).min(2.2) - 0.2;
+                alpha_w
+                    * base
+                    * (1.0 + 0.009 * f32::from(texture_bias) * activity).clamp(0.24, 3.0)
+            }
+        })
+        .collect()
+}
+
+fn nearest_quant_index(target_ac: f32) -> u8 {
+    let mut best_i = 0usize;
+    let mut best_err = f32::INFINITY;
+    for (i, &q) in AC_QUANT.iter().enumerate() {
+        let err = (q as f32 - target_ac).abs();
+        if err < best_err {
+            best_err = err;
+            best_i = i;
+        }
+    }
+    best_i as u8
+}
+
+/// Spatial Noise Shaping (SNS): clusters macroblocks by log local 4x4 variance
+/// into 4 segments via 1D K-means, assigning LOWER quantizers to flat/smooth
+/// blocks (high SSIM sensitivity) and HIGHER quantizers to textured blocks.
+fn sns_segments(
+    source: &Source,
+    cols: usize,
+    rows: usize,
+    base_q: u8,
+    adaptation: u8,
+) -> (Vec<usize>, [u8; 4]) {
+    let n = cols * rows;
+    let mut complexity = Vec::with_capacity(n);
+    for row in 0..rows {
+        for col in 0..cols {
+            let mut log_sum = 0.0f32;
+            for by in 0..4 {
+                for bx in 0..4 {
+                    let var = block4_variance(source, col * 16 + bx * 4, row * 16 + by * 4);
+                    log_sum += (var + 36.0).ln();
+                }
+            }
+            complexity.push(log_sum * (1.0 / 16.0));
+        }
+    }
+
+    let mut sorted = complexity.clone();
+    sorted.sort_unstable_by(f32::total_cmp);
+    let mut centers = [
+        sorted[n / 8],
+        sorted[3 * n / 8],
+        sorted[5 * n / 8],
+        sorted[7 * n / 8],
+    ];
+    let mut assign = vec![0usize; n];
+    for _ in 0..12 {
+        let mut sums = [0.0f32; 4];
+        let mut counts = [0u32; 4];
+        for (i, &c) in complexity.iter().enumerate() {
+            let mut best = 0;
+            let mut best_d = (c - centers[0]).abs();
+            for s in 1..4 {
+                let d = (c - centers[s]).abs();
+                if d < best_d {
+                    best_d = d;
+                    best = s;
+                }
+            }
+            assign[i] = best;
+            sums[best] += c;
+            counts[best] += 1;
+        }
+        for s in 0..4 {
+            if counts[s] > 0 {
+                centers[s] = sums[s] / counts[s] as f32;
+            }
+        }
+        centers.sort_unstable_by(f32::total_cmp);
+    }
+
+    let mean_c = complexity.iter().sum::<f32>() / n as f32;
+    // Anchor complexity floor at moderate texture (~var 55) so ultra-smooth images
+    // (e.g. gradients) automatically receive finer quantization via spatial noise shaping.
+    let ref_c = mean_c.max(4.5);
+    // Preserve quality-to-bitrate calibration relative to baseline average QP (base_q - 4).
+    let ref_q = base_q.saturating_sub(4);
+    let base_ac = AC_QUANT[usize::from(ref_q)] as f32;
+    // Strength scales with `adaptation` (default 12 -> gamma ~ 0.23).
+    let gamma = (f32::from(adaptation) / 12.0) * 0.25;
+    let levels = std::array::from_fn(|s| {
+        let delta = centers[s] - ref_c;
+        let factor = (gamma * delta).exp().clamp(0.50, 1.55);
+        nearest_quant_index(base_ac * factor)
+    });
+    (assign, levels)
 }
 
 #[cfg(test)]
@@ -555,5 +719,51 @@ mod tests {
                 input.iter().skip(3).step_by(4).collect::<Vec<_>>(),
             );
         }
+    }
+
+    #[test]
+    fn encodes_smooth_and_textured_stills_with_sns_and_skip() {
+        // Textured + smooth split image exercises 4-segment SNS and skip RDO.
+        let (width, height) = (96u32, 64u32);
+        let mut input = Vec::with_capacity((width * height * 4) as usize);
+        let mut state = 0x2468_ace1u32;
+        for y in 0..height {
+            for x in 0..width {
+                let (r, g, b) = if x < width / 2 {
+                    // Smooth gradient half.
+                    ((40 + x * 2) as u8, (60 + y * 2) as u8, (120 + x) as u8)
+                } else {
+                    // High-frequency textured half.
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let n = (state >> 24) as u8;
+                    (n, n.wrapping_add(47), n.wrapping_mul(3))
+                };
+                input.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        for quantizer in [18u8, 45, 70] {
+            let options = LossyOptions {
+                quantizer,
+                ..LossyOptions::default()
+            };
+            let data = encode_lossy(&input, width, height, options).unwrap();
+            let raster = crate::decode_lossy(&data).unwrap();
+            assert_eq!((raster.width, raster.height), (width, height));
+            assert_eq!(raster.samples.len(), input.len());
+        }
+        // Flat image exercises unsegmented fallback + skip RDO.
+        let flat = [90u8, 120, 150, 255].repeat((width * height) as usize);
+        let data = encode_lossy(
+            &flat,
+            width,
+            height,
+            LossyOptions {
+                quantizer: 50,
+                ..LossyOptions::default()
+            },
+        )
+        .unwrap();
+        let raster = crate::decode_lossy(&data).unwrap();
+        assert_eq!((raster.width, raster.height), (width, height));
     }
 }

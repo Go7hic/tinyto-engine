@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod bits;
+mod block_split;
 mod decode;
 mod dictionary;
 mod encode;
@@ -13,6 +14,7 @@ mod format;
 mod matches;
 mod prefix;
 mod prefix_write;
+mod zopfli;
 
 use std::io;
 
@@ -203,5 +205,73 @@ mod tests {
         let out_rep = recompress(&br_rep, Effort::Smart).unwrap().unwrap();
         assert!(out_rep.len() < br_rep.len());
         assert_eq!(decode_bounded(&out_rep, rep.len()).unwrap().0, rep);
+    }
+
+    #[test]
+    fn static_dictionary_transforms_match_decoder() {
+        let sample = b" The quick Brown Fox, in the middle of the world.com/index.html \
+            UPPERCASE function(argument, parameter) testing running something with 'quotes' \
+            and \"attributes\"=\"value\" from standard library.\n\treturn result;";
+        let mut matches = Vec::new();
+        let mut decoded = [0u8; 37];
+        let mut total_found = 0usize;
+        for pos in 0..sample.len() {
+            matches.clear();
+            dictionary::lookup_all(&sample[pos..], 0, &mut matches);
+            for &(out_len, base_len, word_id) in &matches {
+                let got_len = dictionary::word(base_len, word_id, &mut decoded).unwrap();
+                assert_eq!(got_len, out_len, "length mismatch at pos={pos}");
+                assert_eq!(
+                    &decoded[..got_len],
+                    &sample[pos..pos + out_len],
+                    "content mismatch at pos={pos} base_len={base_len} word_id={word_id}"
+                );
+                total_found += 1;
+            }
+        }
+        assert!(total_found > 50, "expected rich transformed dictionary matches, got {total_found}");
+    }
+
+    #[test]
+    fn narrow_windows_and_heterogeneous_sections_roundtrip() {
+        // Heterogeneous payload: ASCII text + zero-padded region + structured 4-byte-aligned binary.
+        let mut payload = Vec::with_capacity(96 << 10);
+        for i in 0..400 {
+            payload.extend_from_slice(
+                format!("pub fn compute_item_{}(x: usize) -> usize {{ x + {} }}\n", i % 17, i % 9)
+                    .as_bytes(),
+            );
+        }
+        payload.extend(std::iter::repeat_n(0u8, 8192));
+        let mut st = 0x9e37_79b9u32;
+        for i in 0..16384u32 {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            let instr: u32 = match i % 5 {
+                0 => 0x9100_0000 | ((i % 31) << 5),
+                1 => 0xf940_0000 | ((st & 0x3f) << 10),
+                2 => 0xaa00_03e0 | (i & 31),
+                3 => 0xd65f_03c0,
+                _ => st & 0x00ff_00ff,
+            };
+            payload.extend_from_slice(&instr.to_le_bytes());
+        }
+
+        for window in [10, 14, 16, 18] {
+            let source = reference_input(&payload, 1, window);
+            let (_, src_window) = decode_bounded(&source, payload.len()).unwrap();
+            for effort in [Effort::Fast, Effort::Smart, Effort::Archive] {
+                if let Some(out) = recompress(&source, effort).unwrap() {
+                    assert!(out.len() < source.len());
+                    let (decoded, width) = decode_bounded(&out, payload.len()).unwrap();
+                    assert_eq!(decoded, payload);
+                    assert!(width <= src_window);
+                    let mut ref_dec = Vec::with_capacity(payload.len());
+                    ::brotli::BrotliDecompress(&mut out.as_slice(), &mut ref_dec).unwrap();
+                    assert_eq!(ref_dec, payload);
+                }
+            }
+        }
     }
 }

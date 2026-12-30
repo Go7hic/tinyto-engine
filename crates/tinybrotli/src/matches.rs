@@ -9,6 +9,8 @@ pub(super) struct Command {
     pub(super) start: usize,
     pub(super) insert: usize,
     pub(super) length: usize,
+    #[allow(dead_code)]
+    pub(super) out_len: usize,
     pub(super) distance: usize,
     pub(super) short: Option<usize>,
 }
@@ -459,6 +461,7 @@ impl Finder {
                 start: pending,
                 insert: match_start - pending,
                 length: stop - match_start,
+                out_len: stop - match_start,
                 distance: found.distance,
                 short,
             });
@@ -472,6 +475,7 @@ impl Finder {
                 start: pending,
                 insert: end - pending,
                 length: 2,
+                out_len: 0,
                 distance: 0,
                 short: None,
             });

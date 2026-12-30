@@ -105,6 +105,10 @@ impl Model {
         Self::write_header(&self.frequencies, self.shift, out);
     }
 
+    pub(super) fn frequency(&self, symbol: usize) -> u32 {
+        self.frequencies.get(symbol).copied().unwrap_or(0)
+    }
+
     pub(super) fn mantissa_bits(log: u8, shift: u8) -> u8 {
         log.min(shift.saturating_sub((PRECISION as u8 - log) / 2))
     }
@@ -122,22 +126,10 @@ impl Model {
             return (frequencies, FULL_SHIFT);
         }
         let omitted = Self::omitted(&frequencies);
-        let exact_shift = frequencies
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &frequency)| {
-                if frequency == 0 || frequency.is_power_of_two() || index == omitted {
-                    return None;
-                }
-                let log = frequency.ilog2() as u8;
-                Some(log - frequency.trailing_zeros() as u8 + (PRECISION as u8 - log) / 2)
-            })
-            .max()
-            .unwrap_or(0);
+        let exact_shift = Self::exact_shift(&frequencies, omitted);
         let mut best = frequencies.clone();
         let mut best_shift = exact_shift;
-        let exact_bits = Self::estimated_bits(&frequencies, counts, exact_shift);
-        let mut best_bits = exact_bits;
+        let mut best_bits = Self::estimated_bits(&frequencies, counts, exact_shift);
         let mut stack_rounded = [0u32; ALPHABET];
         let mut heap_rounded = if frequencies.len() > ALPHABET {
             vec![0u32; frequencies.len()]
@@ -149,37 +141,86 @@ impl Model {
         } else {
             &mut heap_rounded
         };
-        for shift in 2..exact_shift {
-            rounded.copy_from_slice(&frequencies);
-            let mut remaining = TOTAL as u32;
-            for (index, frequency) in rounded.iter_mut().enumerate() {
-                if index == omitted {
-                    continue;
-                }
-                if *frequency > 1 {
-                    let log = frequency.ilog2() as u8;
-                    let step = 1 << (log - Self::mantissa_bits(log, shift));
-                    *frequency = (*frequency + step / 2) & !(step - 1);
-                }
-                remaining = remaining.saturating_sub(*frequency);
-            }
-            if remaining == 0 {
-                continue;
-            }
-            // The decoder infers one count from the total and chooses its
-            // position from the frequency exponents written in the header.
-            rounded[omitted] = remaining;
-            if Self::omitted(rounded) != omitted {
+        for shift in 0..exact_shift {
+            if !Self::round_frequencies(&frequencies, omitted, shift, rounded) {
                 continue;
             }
             let bits = Self::estimated_bits(rounded, counts, shift);
-            if bits < best_bits && bits + 5.0 < exact_bits {
+            if bits < best_bits {
                 best.copy_from_slice(rounded);
                 best_shift = shift;
                 best_bits = bits;
             }
         }
         (best, best_shift)
+    }
+
+    fn exact_shift(frequencies: &[u32], omitted: usize) -> u8 {
+        frequencies
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &frequency)| {
+                if frequency == 0 || frequency.is_power_of_two() || index == omitted {
+                    return None;
+                }
+                let log = frequency.ilog2() as u8;
+                Some(log - frequency.trailing_zeros() as u8 + (PRECISION as u8 - log) / 2)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn round_frequencies(frequencies: &[u32], omitted: usize, shift: u8, rounded: &mut [u32]) -> bool {
+        rounded.copy_from_slice(frequencies);
+        let mut remaining = TOTAL as u32;
+        for (index, frequency) in rounded.iter_mut().enumerate() {
+            if index == omitted {
+                continue;
+            }
+            if *frequency > 1 {
+                let log = frequency.ilog2() as u8;
+                let step = 1 << (log - Self::mantissa_bits(log, shift));
+                *frequency = (*frequency + step / 2) & !(step - 1);
+            }
+            remaining = remaining.saturating_sub(*frequency);
+        }
+        if remaining == 0 {
+            return false;
+        }
+        // The decoder infers one count from the total and chooses its
+        // position from the frequency exponents written in the header.
+        rounded[omitted] = remaining;
+        Self::omitted(rounded) == omitted
+    }
+
+    fn best_estimated_bits(frequencies: &[u32], counts: &[u32]) -> f64 {
+        if frequencies.iter().filter(|&&f| f > 0).take(3).count() < 3 {
+            return Self::estimated_bits(frequencies, counts, FULL_SHIFT);
+        }
+        let omitted = Self::omitted(frequencies);
+        let exact_shift = Self::exact_shift(frequencies, omitted);
+        let mut best_bits = Self::estimated_bits(frequencies, counts, exact_shift);
+        let mut stack_rounded = [0u32; ALPHABET];
+        let mut heap_rounded = if frequencies.len() > ALPHABET {
+            vec![0u32; frequencies.len()]
+        } else {
+            Vec::new()
+        };
+        let rounded: &mut [u32] = if frequencies.len() <= ALPHABET {
+            &mut stack_rounded[..frequencies.len()]
+        } else {
+            &mut heap_rounded
+        };
+        for shift in 0..exact_shift {
+            if !Self::round_frequencies(frequencies, omitted, shift, rounded) {
+                continue;
+            }
+            let bits = Self::estimated_bits(rounded, counts, shift);
+            if bits < best_bits {
+                best_bits = bits;
+            }
+        }
+        best_bits
     }
 
     fn write_header(frequencies: &[u32], shift: u8, out: &mut BitWriter) {
@@ -291,10 +332,10 @@ impl Model {
             let mut frequencies = [0u32; ALPHABET];
             let frequencies = &mut frequencies[..trimmed.len()];
             Self::normalize_counts_into(trimmed, frequencies);
-            Self::estimated_bits(frequencies, trimmed, FULL_SHIFT)
+            Self::best_estimated_bits(frequencies, trimmed)
         } else {
             let frequencies = Self::normalize_counts(trimmed);
-            Self::estimated_bits(&frequencies, trimmed, FULL_SHIFT)
+            Self::best_estimated_bits(&frequencies, trimmed)
         }
     }
 

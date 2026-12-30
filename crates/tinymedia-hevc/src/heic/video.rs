@@ -486,6 +486,7 @@ struct AnchorQuantization {
 
 #[derive(Clone, Copy)]
 struct BGroupQuantization {
+    picture_base: u8,
     base: u8,
     disposable_step: i8,
     group: GroupQuantization,
@@ -494,6 +495,7 @@ struct BGroupQuantization {
 impl BGroupQuantization {
     fn new(base: u8, delta: i8, terminal: bool, terminal_step: i8, group: GroupQuantization) -> Self {
         Self {
+            picture_base: base,
             base: base.saturating_add_signed(delta).min(51),
             disposable_step: if terminal { terminal_step } else { 0 },
             group,
@@ -505,6 +507,14 @@ impl BGroupQuantization {
             self.base
         } else {
             self.base.saturating_add_signed(self.disposable_step).min(51)
+        }
+    }
+
+    fn for_pyramid(self, retained_or_carried: bool) -> u8 {
+        if retained_or_carried {
+            self.picture_base
+        } else {
+            self.picture_base.saturating_add_signed(self.disposable_step).min(51)
         }
     }
 }
@@ -4776,6 +4786,18 @@ struct BPictureQuantization {
     chroma: [i8; 2],
 }
 
+fn b_pyramid_qp_offsets() -> Option<[i8; 4]> {
+    crate::scoped_once!(Option<[i8; 4]>, || {
+        let raw = crate::preset::tuning_var("R498_B_PYRAMID_QP").ok()?;
+        let mut fields = raw.split(',');
+        let d1 = fields.next()?.parse::<i8>().ok()?.clamp(-4, 8);
+        let d2 = fields.next()?.parse::<i8>().ok()?.clamp(-4, 8);
+        let d3 = fields.next()?.parse::<i8>().ok()?.clamp(-4, 8);
+        let leaf = fields.next()?.parse::<i8>().ok()?.clamp(-4, 8);
+        Some([d1, d2, d3, leaf])
+    })
+}
+
 fn b_picture_quantization(
     group: BGroupQuantization,
     BPicturePosition { poc, quantizer_span, retained, carried }: BPicturePosition,
@@ -4783,36 +4805,52 @@ fn b_picture_quantization(
     size: [usize; 2],
     leaf_features: impl FnOnce() -> Option<[u32; 18]>,
 ) -> BPictureQuantization {
-    let qp = group.for_picture(retained || carried);
-    let internal_delta = crate::preset::tuning_var("R108_INTERNAL").ok().and_then(|s|s.parse::<i8>().ok()).unwrap_or(-1);
-    let quantizer_retained = quantizer_span > 2;
-    let internal_qp = if quantizer_retained {
-        qp.saturating_add_signed(internal_delta.saturating_add(b_retained_adjustment(quantizer_span))).min(51)
-    } else { qp };
-    let initial_delta = crate::preset::tuning_var("R108_INITIAL").ok().and_then(|s|s.parse().ok()).unwrap_or(0);
-    let middle_qp = if poc <= 2 { internal_qp.saturating_add_signed(initial_delta).min(51) } else { internal_qp };
-    let nominal_qp = middle_qp;
-    let middle_qp = if !quantizer_retained {
-        let (uniform, schedule) = crate::scoped_once!((i8, Vec<i8>), || {
-            let uniform = crate::preset::tuning_var("R110_LEAF_QP").ok().and_then(|s|s.parse().ok()).unwrap_or(0);
-            let schedule = crate::preset::tuning_var("R110_LEAF_SCHEDULE").unwrap_or_default()
-                .split(',').map(|x|x.parse().unwrap_or(uniform)).collect();
-            (uniform,schedule)
-        });
-        let model = crate::preset::tuning_var("R110_LEAF_MODEL").ok().and_then(|s|s.parse::<i8>().ok()).unwrap_or(0);
-        let trace = crate::preset::tuning_var_os("R110_LEAF_TRACE").is_some();
-        let default = schedule.get(usize::from(poc)).copied().unwrap_or(uniform);
-        let observations = if model != 0 || trace { leaf_features() } else { None };
-        let delta = if let Some(feature) = observations {
-            if trace {
-                eprintln!("LEAF {poc} {}", feature.map(|x| x.to_string()).join(","));
-            }
-            if model != 0 { leaf_qp_delta(feature, model) } else { default }
+    let (nominal_qp, middle_qp) = if let Some(pyr) = b_pyramid_qp_offsets() {
+        let base_qp = group.for_pyramid(retained || carried);
+        let step = if quantizer_span >= 9 {
+            pyr[0]
+        } else if quantizer_span >= 5 {
+            pyr[1]
+        } else if quantizer_span >= 3 {
+            pyr[2]
         } else {
-            default
+            pyr[3]
         };
-        middle_qp.saturating_add_signed(delta).min(51)
-    } else { middle_qp };
+        let target = base_qp.saturating_add_signed(step).min(51);
+        (target, target)
+    } else {
+        let qp = group.for_picture(retained || carried);
+        let internal_delta = crate::preset::tuning_var("R108_INTERNAL").ok().and_then(|s|s.parse::<i8>().ok()).unwrap_or(-1);
+        let quantizer_retained = quantizer_span > 2;
+        let internal_qp = if quantizer_retained {
+            qp.saturating_add_signed(internal_delta.saturating_add(b_retained_adjustment(quantizer_span))).min(51)
+        } else { qp };
+        let initial_delta = crate::preset::tuning_var("R108_INITIAL").ok().and_then(|s|s.parse().ok()).unwrap_or(0);
+        let middle_qp = if poc <= 2 { internal_qp.saturating_add_signed(initial_delta).min(51) } else { internal_qp };
+        let nominal_qp = middle_qp;
+        let middle_qp = if !quantizer_retained {
+            let (uniform, schedule) = crate::scoped_once!((i8, Vec<i8>), || {
+                let uniform = crate::preset::tuning_var("R110_LEAF_QP").ok().and_then(|s|s.parse().ok()).unwrap_or(0);
+                let schedule = crate::preset::tuning_var("R110_LEAF_SCHEDULE").unwrap_or_default()
+                    .split(',').map(|x|x.parse().unwrap_or(uniform)).collect();
+                (uniform,schedule)
+            });
+            let model = crate::preset::tuning_var("R110_LEAF_MODEL").ok().and_then(|s|s.parse::<i8>().ok()).unwrap_or(0);
+            let trace = crate::preset::tuning_var_os("R110_LEAF_TRACE").is_some();
+            let default = schedule.get(usize::from(poc)).copied().unwrap_or(uniform);
+            let observations = if model != 0 || trace { leaf_features() } else { None };
+            let delta = if let Some(feature) = observations {
+                if trace {
+                    eprintln!("LEAF {poc} {}", feature.map(|x| x.to_string()).join(","));
+                }
+                if model != 0 { leaf_qp_delta(feature, model) } else { default }
+            } else {
+                default
+            };
+            middle_qp.saturating_add_signed(delta).min(51)
+        } else { middle_qp };
+        (nominal_qp, middle_qp)
+    };
     let picture_step = experimental_b_qp(poc).saturating_add(group.group.for_b(retained || carried)[0]);
     #[cfg(r372_leaf_texture)]
     let (texture_step, texture_chroma) = {

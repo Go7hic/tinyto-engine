@@ -41,12 +41,16 @@ impl Orders {
                     }
                 }
             }
-            if visits < 40 {
+            if visits < 32 {
                 continue;
             }
+            let min_count = (visits / 96).max(2);
             for (order, counts) in orders.0[kind as usize].iter_mut().zip(&counts) {
-                // Equal frequencies keep the natural scan, including all unused bins.
-                order[skip..].sort_by_key(|&position| std::cmp::Reverse(counts[position]));
+                // Keep sparse tail coefficients in natural order so the Lehmer code stays compact.
+                order[skip..].sort_by_key(|&position| {
+                    let c = counts[position];
+                    std::cmp::Reverse(if c >= min_count { c } else { 0 })
+                });
                 changed |= order.as_slice() != tables.order(kind);
             }
         }
