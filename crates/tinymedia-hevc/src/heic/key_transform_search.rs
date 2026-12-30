@@ -72,7 +72,7 @@ fn sao_role_allowed(role: u8) -> bool {
 impl<T: Copy + Into<i32>> Picture<'_, T> {
     fn choose_key_transform(
         &mut self, [x, y]: [usize; 2], side: usize, q: Quantization, mpm: [u8; 3],
-        modes: [u8; 4], policy: KeyTransformSearch, best: &mut CodingUnit, saved: &mut [Vec<i16>; 3],
+        modes: &[u8], policy: KeyTransformSearch, best: &mut CodingUnit, saved: &mut [Vec<i16>; 3],
     ) {
         if best.cost <= q.lambda * (side * side) as i64 / 3 {
             return;
@@ -86,7 +86,8 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
         let previous_mode = best.luma.first();
         let mut tried = 0u64;
         let mut rejected = false;
-        for mode in std::iter::once(previous_mode).chain(modes[..policy.modes].iter().copied()) {
+        let mode_count = policy.modes.min(modes.len());
+        for mode in std::iter::once(previous_mode).chain(modes[..mode_count].iter().copied()) {
             if finalists.is_some_and(|count| tried.count_ones() >= count) {
                 break;
             }
@@ -101,12 +102,12 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
             let chroma = chroma_mode(mode, explicit);
             let luma = IntraMode { value: mode, predicted: mpm };
             let initial_cost = q.lambda * (4 + luma.bits() + 2 * i64::from(explicit.is_some()));
-            let max_errors = std::array::from_fn(|i| {
+            let max_errors = (policy.allowance > 0).then(|| std::array::from_fn(|i| {
                 let plane_side = side >> usize::from(i != 0);
                 best.errors[i] + (plane_side * plane_side) as i64 * policy.allowance / 1000
-            });
+            }));
             if let Some(trial) = self.split_transform_to_depth(
-                [x, y], side, [mode, chroma], q, initial_cost, best.cost, Some(max_errors), policy.depth,
+                [x, y], side, [mode, chroma], q, initial_cost, best.cost, max_errors, policy.depth,
             ) {
                 *best = CodingUnit {
                     luma: LumaModes::Whole(luma), explicit_chroma: explicit, transform: trial.tree,

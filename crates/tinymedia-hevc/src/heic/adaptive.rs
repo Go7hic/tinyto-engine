@@ -64,6 +64,32 @@ pub struct AdaptiveOptions {
     pub still_refine_intra: bool,
     /// Enable post-deblock 3-plane (Y+Cb+Cr) SAO for still HEIC encoding.
     pub still_full_sao: bool,
+    /// Permille scale applied to `Quantization::new().lambda` for still HEIC (`1000` = unscaled).
+    pub still_rd_permille: u16,
+    /// SAO rate multipliers `[Y, Cb, Cr]` (percent of scaled lambda) for still HEIC.
+    pub still_sao_rates: [i64; 3],
+    /// Keep still HEIC single-slice instead of horizontal slice bands.
+    pub still_single_slice: bool,
+    /// Use live CABAC residual bit counting and consistent RDO costs for still HEIC.
+    pub still_exact_rate: bool,
+    /// Live trellis RDOQ strength for still HEIC (`0` disables).
+    pub still_trellis_strength: i64,
+    /// Enable live trellis across all intra scan orders and 4×4 DST/DCT blocks.
+    pub still_trellis_all_scans: bool,
+    /// Full 5-mode exact RDO chroma intra mode search for still HEIC.
+    pub still_chroma_rdo: bool,
+    /// Enable HEVC strong intra smoothing on 32×32 luma blocks for still HEIC.
+    pub still_strong_smooth: bool,
+    /// PPS deblocking filter `[beta_offset_div2, tc_offset_div2]` for still HEIC.
+    pub still_deblock_offsets: [i8; 2],
+    /// Two-phase SATD + MPM-guaranteed intra shortlist and 4-mode 4×4 PART_NxN RDO.
+    pub still_full_satd: bool,
+    /// Spatial AQ mode for still HEIC (`0` = legacy `local_qp`, `1` = 32×32 variance AQ, `2` = 16×16 QG variance AQ).
+    pub still_aq_mode: u8,
+    /// Variance spatial AQ strength in tenths (e.g. `10` = 1.0) for still HEIC.
+    pub still_aq_strength: i16,
+    /// Maximum `|delta_qp|` for still variance spatial AQ.
+    pub still_aq_range: i8,
 }
 
 impl AdaptiveOptions {
@@ -103,6 +129,19 @@ impl Default for AdaptiveOptions {
             still_key_transform: false,
             still_refine_intra: false,
             still_full_sao: false,
+            still_rd_permille: 1000,
+            still_sao_rates: [100, 200, 200],
+            still_single_slice: false,
+            still_exact_rate: false,
+            still_trellis_strength: 0,
+            still_trellis_all_scans: false,
+            still_chroma_rdo: false,
+            still_strong_smooth: false,
+            still_deblock_offsets: [0; 2],
+            still_full_satd: false,
+            still_aq_mode: 0,
+            still_aq_strength: 0,
+            still_aq_range: 3,
         }
     }
 }
@@ -265,7 +304,7 @@ pub(super) fn syntax(depth: u8, options: AdaptiveOptions, video: bool) -> Syntax
         intra_transform_depth: if video && depth == 8 {
             video_intra_transform_depth()
         } else {
-            options.still_intra_depth.clamp(1, 2)
+            options.still_intra_depth.clamp(1, 3)
         },
         inter_transform_depth: if video { split_settings().inter_depth() } else { 0 },
         transform_skip: options.transform_skip,
@@ -283,6 +322,13 @@ pub(super) fn syntax(depth: u8, options: AdaptiveOptions, video: bool) -> Syntax
             transform::ScalingSet::video()
         } else {
             options.video_scaling
+        },
+        strong_smooth: !video && options.still_strong_smooth,
+        deblock_offsets: if video { [0; 2] } else { options.still_deblock_offsets },
+        still_qp_group_depth: if !video && options.adaptive_qp && options.still_aq_mode == 2 {
+            1
+        } else {
+            0
         },
     }
 }
@@ -631,7 +677,9 @@ pub(super) fn encode_picture<T: Copy + Into<i32> + Sync>(
     scratch: &mut PictureScratch,
 ) -> Result<EncodedPicture, WriteError> {
     #[cfg(r388_bands)]
-    if let Some(bands) = choose_slice_bands(dimensions, padded, depth, &mode, scratch) {
+    if !(matches!(mode, SliceMode::Still) && options.still_single_slice)
+        && let Some(bands) = choose_slice_bands(dimensions, padded, depth, &mode, scratch)
+    {
         return encode_slice_bands(dimensions, padded, samples, qp, depth, options, &mode, scratch, bands);
     }
     encode_picture_slice(dimensions, padded, samples, qp, depth, options, mode, scratch, None)
@@ -734,7 +782,7 @@ fn encode_picture_slice<T: Copy + Into<i32> + Sync>(
     let intra_transform_depth = if depth == 8 && !matches!(mode, SliceMode::Still) {
         video_intra_transform_depth()
     } else {
-        options.still_intra_depth.clamp(1, 2)
+        options.still_intra_depth.clamp(1, 3)
     };
     let explicit_key_quantization = (video_idr && constant_qp.is_none())
         .then(|| key_quantization_map([width, height])).flatten();
@@ -772,12 +820,44 @@ fn encode_picture_slice<T: Copy + Into<i32> + Sync>(
             Some(refs.distances[0][0]),
         _ => None,
     };
-    options.residual_rate = residual_rate(quality_role, qp, capture_order, anchor_span).map(|mut rate| {
-        if rate.chroma_rd.is_some() && !chroma_rd_picture_allowed(capture_order) {
-            rate.chroma_rd = None;
-        }
-        rate
-    });
+    options.residual_rate = if matches!(mode, SliceMode::Still) && options.still_exact_rate {
+        Some(ResidualRate {
+            qp,
+            weight: 100,
+            temporal_price: [100; 2],
+            predicted: false,
+            chroma: false,
+            chroma_intra: false,
+            chroma_rd: None,
+            min_side: 4,
+            planes: 3,
+            fast: false,
+            short_table: true,
+            prefix_table: true,
+            live_mix: 100,
+            chroma_pruning: false,
+            group_search: (options.still_trellis_strength > 0).then_some(ResidualGroupPolicy {
+                min_side: if options.still_trellis_all_scans { 4 } else { 8 },
+                planes: 3,
+                strength: options.still_trellis_strength,
+            }),
+            suffix_rate_percent: 0,
+            shrink_rate_percent: 0,
+            group_refinement: None,
+            low_frequency_trial: None,
+            nearest_chroma: false,
+            zero: None,
+            early_zero: None,
+            cache: rate_cache_settings(),
+        })
+    } else {
+        residual_rate(quality_role, qp, capture_order, anchor_span).map(|mut rate| {
+            if rate.chroma_rd.is_some() && !chroma_rd_picture_allowed(capture_order) {
+                rate.chroma_rd = None;
+            }
+            rate
+        })
+    };
     options.intra_residual = (depth == 8 && options.residual_rate.is_some())
         .then(|| IntraResidualPolicy::for_role(quality_role)).flatten();
     options.inverse_search = transform::inverse_search();
@@ -849,7 +929,9 @@ fn encode_picture_slice<T: Copy + Into<i32> + Sync>(
     let options = AdaptiveOptions {search_chroma: options.search_chroma || color_paths != 0 && color_intra_options() & 8 != 0, ..options};
     let deblock_inter = use_inter_neighbours && options.picture.deblock
         && (!bidirectional || b_deblock_active());
-    let deblock_offsets = if deblock_inter || video_idr && options.picture.deblock {
+    let deblock_offsets = if matches!(mode, SliceMode::Still) && options.picture.deblock {
+        options.still_deblock_offsets
+    } else if deblock_inter || video_idr && options.picture.deblock {
         super::deblock::filter_offsets(quality_role, capture_order)
     } else {
         [0; 2]
@@ -878,9 +960,10 @@ fn encode_picture_slice<T: Copy + Into<i32> + Sync>(
         Some(FullSaoPolicy {
             roles: 1,
             scoped: false,
-            rates: [100, 200, 200],
+            rates: options.still_sao_rates,
             modes: [3, 3],
             trace: false,
+            fast_kernel: true,
             luma_reference: None,
         })
     } else {
@@ -1206,9 +1289,9 @@ fn encode_picture_slice<T: Copy + Into<i32> + Sync>(
         } else if matches!(mode, SliceMode::Still) && options.still_key_transform {
             Some(KeyTransformSearch {
                 depth: intra_transform_depth,
-                modes: usize::from(options.still_intra_modes).clamp(2, 4),
+                modes: usize::from(options.still_intra_modes).clamp(2, 8),
                 minimum_side: 8,
-                allowance: 500,
+                allowance: if options.still_exact_rate { 0 } else { 500 },
             })
         } else {
             KeyTransformSearch::for_inter_picture(quality_role, capture_order)
@@ -1217,7 +1300,7 @@ fn encode_picture_slice<T: Copy + Into<i32> + Sync>(
         p_intra_modes: if video_idr {
             key_intra_modes()
         } else if matches!(mode, SliceMode::Still) && options.still_intra_modes > 2 {
-            Some((usize::from(options.still_intra_modes).min(4), 100))
+            Some((usize::from(options.still_intra_modes).min(8), 100))
         } else if quality_role == 4 {
             bi_distance.and_then(|refs| {
                 retained_intra_modes(refs[0][0].abs() + refs[1][0].abs())
@@ -1329,7 +1412,13 @@ fn encode_picture_slice<T: Copy + Into<i32> + Sync>(
     let b_sao = b_sao_rate(quality_role);
     let mut wide_sao = (sao_luma && (coding_side == WIDE_CTU || full_sao.is_some()) && probe_step.is_none()).then(|| {
         let unit = Quantization::new(qp, depth, options.picture).lambda;
-        let base = if use_inter_neighbours { (unit / (anchor_sao * b_sao)).max(1) } else { unit };
+        let base = if use_inter_neighbours {
+            (unit / (anchor_sao * b_sao)).max(1)
+        } else if matches!(mode, SliceMode::Still) {
+            (unit * i64::from(options.still_rd_permille) / 1000).max(1)
+        } else {
+            unit
+        };
         WideSaoPicture {
             header_bytes: slice.bytes.len(), syntax: [contexts.sao_merge, contexts.sao_type],
             lambda: if full_sao.is_some() { base } else { (base * wide_sao_rate().unwrap_or(100) / 100).max(1) },
@@ -1389,6 +1478,24 @@ fn encode_picture_slice<T: Copy + Into<i32> + Sync>(
     };
     let contrast_qp = b_contrast_quantization(quality_role).filter(|_| !fixed_p_qp);
     let tiled_qp = b_tiled_quantization(quality_role).filter(|_| !fixed_p_qp);
+    let still_aq_map: Option<(usize, Vec<i8>)> = (matches!(mode, SliceMode::Still)
+        && options.adaptive_qp
+        && options.still_aq_mode != 0
+        && options.still_aq_strength != 0)
+        .then(|| {
+            compute_still_variance_aq(
+                &picture.planes,
+                [padded_w, padded_h],
+                depth,
+                options.still_aq_strength,
+                options.still_aq_range,
+            )
+        });
+    let still_rd_permille = if matches!(mode, SliceMode::Still) {
+        Some(i64::from(options.still_rd_permille))
+    } else {
+        None
+    };
     let inter_rate = if anchor { p_rate_scale() } else if reference.is_some() { inter_rate_scale() } else { 100 };
     let rate_percent = if quality_role == 2 {
         anchor_picture_rate(capture_order)
@@ -1900,7 +2007,20 @@ fn encode_picture_slice<T: Copy + Into<i32> + Sync>(
             }
             let predicted_qp = wide_qps.as_ref().map_or(prev_qp, |map| map.predict([x, y], prev_qp));
             let repeat_mask = picture.block_copies(x, y).mask();
-            let local_qp = if use_activity_qp && repeat_mask != u16::MAX {
+            let still_aq_16: Option<[u8; 4]> = still_aq_map.as_ref().map(|(aq_cols, deltas)| {
+                let bx = x / 16;
+                let by = y / 16;
+                CHILDREN.map(|(dx, dy)| {
+                    let qx = (bx + dx).min(aq_cols.saturating_sub(1));
+                    let qy = by + dy;
+                    let idx = (qy * *aq_cols + qx).min(deltas.len().saturating_sub(1));
+                    qp.saturating_add_signed(deltas[idx]).min(51)
+                })
+            });
+            let local_qp = if let Some(q16) = still_aq_16 {
+                let sum: u16 = q16.into_iter().map(u16::from).sum();
+                ((sum + 2) / 4).min(51) as u8
+            } else if use_activity_qp && repeat_mask != u16::MAX {
                 picture.planes[0].local_qp(x, y, qp, depth, low_activity_delta, texture_qp,
                     reference.zip(low_activity_release).map(|(r, policy)| (&r.planes[0][..], policy)))
             } else {
@@ -1959,17 +2079,29 @@ fn encode_picture_slice<T: Copy + Into<i32> + Sync>(
                 rate_percent
             };
             let ctu_rate = ctu_rate * price / 100;
-            q.lambda = (q.lambda * ctu_rate / 100).max(1);
+            if let Some(permille) = still_rd_permille {
+                q.lambda = (q.lambda * permille / 1000).max(1);
+            } else {
+                q.lambda = (q.lambda * ctu_rate / 100).max(1);
+            }
             if let Some(policy) = contrast_qp.filter(|policy| policy.rate_percent != 100) {
                 q.lambda = (q.lambda * policy.rate_percent / 100).max(1);
             }
-            let mut group_targets = group_policy.map(|policy| {
-                policy.targets(&picture.planes[0],[x,y],quality_role,local_qp,depth)
-            });
+            let mut group_targets = if let Some(q16) = still_aq_16.filter(|_| options.still_aq_mode == 2) {
+                Some(QpGroups::Blocks16(q16))
+            } else {
+                group_policy.map(|policy| {
+                    policy.targets(&picture.planes[0],[x,y],quality_role,local_qp,depth)
+                })
+            };
             picture.qp_groups = group_targets.map(|group| group.map(|target| {
                 if target == local_qp { return q; }
                 let mut choice = Quantization::new(target,depth,options.picture);
-                choice.lambda = (choice.lambda * ctu_rate / 100).max(1);
+                if let Some(permille) = still_rd_permille {
+                    choice.lambda = (choice.lambda * permille / 1000).max(1);
+                } else {
+                    choice.lambda = (choice.lambda * ctu_rate / 100).max(1);
+                }
                 if let Some(policy) = contrast_qp.filter(|policy| policy.rate_percent != 100) {
                     choice.lambda = (choice.lambda * policy.rate_percent / 100).max(1);
                 }
@@ -2895,7 +3027,18 @@ impl<T: Copy + Into<i32>> Plane<'_, T> {
     }
 
     fn references(&self, x: usize, y: usize, side: usize, depth: u8) -> References {
-        References::new(side, depth, |dx, dy| {
+        self.references_with_smoothing(x, y, side, depth, super::intra::strong_intra_smoothing())
+    }
+
+    fn references_with_smoothing(
+        &self,
+        x: usize,
+        y: usize,
+        side: usize,
+        depth: u8,
+        strong_smooth: bool,
+    ) -> References {
+        References::new_with_smoothing(side, depth, strong_smooth, |dx, dy| {
             let x = x.checked_add_signed(dx)?;
             let y = y.checked_add_signed(dy)?;
             if x >= self.stride || y >= self.rows {
@@ -4587,7 +4730,7 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
             })
         };
         self.mark(x, y, side, mode, depth);
-        let below_split_cutoff = unsplit_cost < q.lambda * area / split_rate;
+        let below_split_cutoff = !self.options.still_exact_rate && unsplit_cost < q.lambda * area / split_rate;
         let expanded = tree_rate.and_then(|trial| trial.policy.expanded).is_some_and(|setting| {
             side == CTU && below_split_cutoff && setting.bidirectional == self.bidirectional
                 && (self.bidirectional || self.p_distances[0] > 0)
@@ -7247,18 +7390,20 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
         mpm: [u8; 3],
         q: Quantization,
     ) -> CodingUnit {
-        let refs = self.planes[0].references(x, y, side, self.depth);
+        let strong_smooth = self.options.still_strong_smooth || super::intra::strong_intra_smoothing();
+        let refs = self.planes[0].references_with_smoothing(x, y, side, self.depth, strong_smooth);
         let base_modes = if self.refine_intra && !self.neutral_chroma && color_intra_options() & 16 != 0 { 4 } else { 2 };
         let keep = base_modes;
-        let (modes, keep) = if refs.is_constant() {
+        let (modes, keep, mode_limit) = if refs.is_constant() {
             // All predictions have the same sampled error. Prefer the two
             // cheapest signaling modes, keeping the ascending tie order.
             let mut candidates = mpm;
             candidates.sort_unstable();
-            ([candidates[0], candidates[1], candidates[2], candidates[2]], keep)
+            ([candidates[0], candidates[1], candidates[2], candidates[2], candidates[2], candidates[2], candidates[2], candidates[2]], keep, 4)
         } else {
             let limit = self.p_intra_modes.map_or(keep, |p| p.0.max(keep))
-                .max(self.key_transform.filter(|p| side >= p.minimum_side).map_or(0, |p| p.modes));
+                .max(self.key_transform.filter(|p| side >= p.minimum_side).map_or(0, |p| p.modes))
+                .min(8);
             #[cfg(r364_intra_rank)]
             let ranking = if side == CTU && self.depth == 8 && self.use_inter_neighbours
                 && limit == 2
@@ -7287,8 +7432,9 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
                     std::array::from_fn(|col| self.planes[0].original(x + 2 * col, y + 2 * row))
                 });
             }
-            let mut modes = [(i64::MAX, 0); 4];
+            let mut modes = [(i64::MAX, 0); 8];
             let preferred = if cfg!(r158_intra_priority) { mpm.as_slice() } else { &[] };
+            let satd_cap = if self.options.still_full_satd { 8usize.max(limit) } else { limit };
             for mode in preferred.iter().copied().chain((0..35).filter(|mode| !preferred.contains(mode))) {
                 let prediction = refs.prediction(mode, true, self.depth);
                 let mut satd = if mpm.contains(&mode) { 0 } else { side as i64 };
@@ -7301,35 +7447,33 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
                         std::array::from_fn(|col| samples[row][col] - predicted[row][col])
                     });
                     satd += transform::hadamard_cost(residual);
-                    if (satd, mode) >= modes[limit-1] {
+                    if (satd, mode) >= modes[satd_cap - 1] {
                         break;
                     }
                 }
                 // The mode number resolves ties regardless of visit order.
-                if let Some(at) = modes[..limit].iter().position(|entry| (satd, mode) < *entry) {
-                    modes.copy_within(at..limit-1, at+1);
-                    modes[at]=(satd,mode);
+                if let Some(at) = modes[..satd_cap].iter().position(|entry| (satd, mode) < *entry) {
+                    modes.copy_within(at..satd_cap - 1, at + 1);
+                    modes[at] = (satd, mode);
                 }
             }
-            let retained = if ranking == 3 { 4 } else {
-                self.p_intra_modes.map_or(keep, |(_, slack)| {
-                    let ceiling = modes[keep-1].0 * (100 + slack) / 100;
-                    keep + modes[keep..limit].iter().take_while(|row| row.0 <= ceiling).count()
-                })
-            };
-            if ranking == 2 {
-                // Re-score only the shortlisted modes on the other sample phase.
-                let odd: [[[i32; 4]; 4]; 16] = std::array::from_fn(|tile| {
-                    let x = x + (tile % tile_count) * 8 + 1;
-                    let y = y + (tile / tile_count) * 8 + 1;
-                    std::array::from_fn(|row| {
-                        std::array::from_fn(|col| self.planes[0].original(x + 2 * col, y + 2 * row))
-                    })
-                });
-                for (score, mode) in &mut modes[..limit] {
+            if ranking == 2 || self.options.still_full_satd {
+                // Re-score shortlisted modes on the odd sample phase for higher accuracy.
+                let mut odd = [[[0; 4]; 4]; 16];
+                for tile in 0..tile_count * tile_count {
+                    let tx = x + (tile % tile_count) * 8 + 1;
+                    let ty = y + (tile / tile_count) * 8 + 1;
+                    odd[tile] = std::array::from_fn(|row| {
+                        std::array::from_fn(|col| self.planes[0].original(tx + 2 * col, ty + 2 * row))
+                    });
+                }
+                for (score, mode) in &mut modes[..satd_cap] {
+                    if *score == i64::MAX {
+                        continue;
+                    }
                     let prediction = refs.prediction(*mode, true, self.depth);
                     *score += if mpm.contains(mode) { 0 } else { side as i64 };
-                    for (tile, samples) in odd.iter().enumerate() {
+                    for (tile, samples) in odd[..tile_count * tile_count].iter().enumerate() {
                         let predicted = prediction.subsampled(
                             tile % tile_count * 8 + 1, tile / tile_count * 8 + 1,
                         );
@@ -7339,9 +7483,32 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
                         *score += transform::hadamard_cost(residual);
                     }
                 }
-                modes[..limit].sort_unstable();
+                modes[..satd_cap].sort_unstable();
             }
-            (modes.map(|(_, mode)| mode), retained)
+            let retained = if ranking == 3 { 4 } else if self.options.still_full_satd {
+                limit
+            } else {
+                self.p_intra_modes.map_or(keep, |(_, slack)| {
+                    let ceiling = modes[keep - 1].0 * (100 + slack) / 100;
+                    keep + modes[keep..limit].iter().take_while(|row| row.0 <= ceiling).count()
+                })
+            };
+            let mut mode_ids = modes.map(|(_, mode)| mode);
+            let mut retained = retained;
+            if self.options.still_full_satd {
+                // Guarantee all 3 MPMs are in the RDO shortlist if slots remain.
+                for &m in &mpm {
+                    if !mode_ids[..retained].contains(&m) {
+                        if retained < 8 {
+                            mode_ids[retained] = m;
+                            retained += 1;
+                        } else if limit < 8 {
+                            mode_ids[limit - 1] = m;
+                        }
+                    }
+                }
+            }
+            (mode_ids, retained, retained.max(limit))
         };
         let mut best: Option<CodingUnit> = None;
         let mut reconstruction = self.take_saved();
@@ -7426,8 +7593,13 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
         if allow_transform_split && best.cost > q.lambda * (side * side) as i64 / 2 {
             let mode = best.luma.first();
             let modes = [mode, chroma_mode(mode, best.explicit_chroma)];
+            let split_initial = if self.options.still_exact_rate {
+                q.lambda * (4 + best.luma.entries()[0].bits() + 2 * i64::from(best.explicit_chroma.is_some()))
+            } else {
+                q.lambda * 4
+            };
             if let Some(trial) =
-                self.split_transform([x, y], side, modes, q, q.lambda * 4, best.cost, None)
+                self.split_transform([x, y], side, modes, q, split_initial, best.cost, None)
             {
                 best.transform = trial.tree;
                 best.cost = trial.cost;
@@ -7450,7 +7622,10 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
             );
         }
         if let Some(policy) = self.key_transform.filter(|p| side >= p.minimum_side) {
-            self.choose_key_transform([x, y], side, q, mpm, modes, policy, &mut best, &mut reconstruction);
+            self.choose_key_transform([x, y], side, q, mpm, &modes[..mode_limit], policy, &mut best, &mut reconstruction);
+        }
+        if self.options.still_chroma_rdo && !self.neutral_chroma {
+            self.optimize_still_chroma_mode([x, y], side, q, &mut best, &mut reconstruction);
         }
         if self.refine_intra && side == MIN_CU {
             if self.refine_shared && best.cost > q.lambda * 22 {
@@ -7672,20 +7847,62 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
             Some(TransformTree::Leaf([Some(block.block), None, None]))
         });
         let first = modes[0];
-        let explicit_chroma = self.choose_chroma_mode(x/2,y/2,4,first.value);
-        let chroma_mode = chroma_mode(first.value, explicit_chroma);
-        let mut errors=[error, 0, 0];
-        let chroma = [1,2].map(|component| {
-            if self.neutral_chroma {
-                cost+=q.lambda;
-                return Some(Block{coefficients:None,scan:Scan::Diagonal,skip:false});
+        let mut errors = [error, 0, 0];
+        let (explicit_chroma, chroma) = if self.options.still_chroma_rdo && !self.neutral_chroma {
+            let mut best_choice: Option<(i64, Option<u8>, [i64; 2], [Option<Block>; 2], [Vec<i16>; 2])> = None;
+            let [cx, cy] = [x / 2, y / 2];
+            let refs = [1, 2].map(|c| self.planes[c].references(cx, cy, 4, self.depth));
+            for cand in [None, Some(0), Some(1), Some(2), Some(3)] {
+                let cmode = chroma_mode(first.value, cand);
+                let mut ccost = q.lambda * 2 * i64::from(cand.is_some());
+                let mut cerr = [0i64; 2];
+                let blocks = [1, 2].map(|component| {
+                    let (b_cost, b_err, blk) = self.block(component, cx, cy, 4, cmode, q, Some(&refs[component - 1]));
+                    ccost += b_cost;
+                    cerr[component - 1] = b_err;
+                    Some(blk)
+                });
+                if best_choice.as_ref().is_none_or(|b| ccost < b.0) {
+                    let snap = [1, 2].map(|c| {
+                        let plane = &self.planes[c];
+                        let mut v = Vec::with_capacity(16);
+                        for row in cy..cy + 4 {
+                            let start = row * plane.stride + cx;
+                            v.extend_from_slice(&plane.reconstructed[start..start + 4]);
+                        }
+                        v
+                    });
+                    best_choice = Some((ccost, cand, cerr, blocks, snap));
+                }
             }
-            let (bits, err, ru)=self.block(component,x/2,y/2,4,chroma_mode,q,None);
-            cost+=bits;
-            errors[component]=err;
-            Some(ru)
-        });
-        cost += q.lambda * 2 * i64::from(explicit_chroma.is_some());
+            let (ccost, cand, cerr, blocks, snap) = best_choice.unwrap();
+            for (c, pix) in [1, 2].into_iter().zip(snap) {
+                let plane = &mut self.planes[c];
+                for (row, src) in pix.chunks_exact(4).enumerate() {
+                    let start = (cy + row) * plane.stride + cx;
+                    plane.reconstructed[start..start + 4].copy_from_slice(src);
+                }
+            }
+            cost += ccost;
+            errors[1] = cerr[0];
+            errors[2] = cerr[1];
+            (cand, blocks)
+        } else {
+            let explicit_chroma = self.choose_chroma_mode(x / 2, y / 2, 4, first.value);
+            let cmode = chroma_mode(first.value, explicit_chroma);
+            let chroma = [1, 2].map(|component| {
+                if self.neutral_chroma {
+                    cost += q.lambda;
+                    return Some(Block { coefficients: None, scan: Scan::Diagonal, skip: false });
+                }
+                let (bits, err, ru) = self.block(component, x / 2, y / 2, 4, cmode, q, None);
+                cost += bits;
+                errors[component] = err;
+                Some(ru)
+            });
+            cost += q.lambda * 2 * i64::from(explicit_chroma.is_some());
+            (explicit_chroma, chroma)
+        };
         if cost >= limit {
             return None;
         }
@@ -7705,6 +7922,68 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
             cost,
             errors,
         })
+    }
+
+    fn optimize_still_chroma_mode(
+        &mut self,
+        [x, y]: [usize; 2],
+        side: usize,
+        q: Quantization,
+        best: &mut CodingUnit,
+        saved: &mut [Vec<i16>; 3],
+    ) {
+        let luma_mode = best.luma.first();
+        let initial = best.explicit_chroma;
+        let base_chroma_rate = |choice: Option<u8>| q.lambda * 2 * i64::from(choice.is_some());
+        // Re-evaluate initial chroma to obtain exact chroma-only RD cost matching refit_intra_shape.
+        self.save(x, y, side, saved);
+        let base = self.refit_intra_shape(
+            &best.transform, [x, y], side, [luma_mode, chroma_mode(luma_mode, initial)], q, false,
+        );
+        let base_total = base.cost + base_chroma_rate(initial);
+        let mut winner_cost = base_total;
+        let mut winner_choice = initial;
+        let mut winner_tree: Option<TransformCandidate> = None;
+        let mut best_chroma_pix = [Vec::new(), Vec::new()];
+        let [cx, cy, cside] = [x / 2, y / 2, side / 2];
+        for cand in [None, Some(0), Some(1), Some(2), Some(3)] {
+            if cand == initial {
+                continue;
+            }
+            self.clear_chroma_region([x, y], side);
+            let trial = self.refit_intra_shape(
+                &best.transform, [x, y], side, [luma_mode, chroma_mode(luma_mode, cand)], q, false,
+            );
+            let trial_total = trial.cost + base_chroma_rate(cand);
+            if trial_total < winner_cost {
+                winner_cost = trial_total;
+                winner_choice = cand;
+                winner_tree = Some(trial);
+                for (i, plane) in self.planes[1..].iter().enumerate() {
+                    best_chroma_pix[i].clear();
+                    best_chroma_pix[i].reserve(cside * cside);
+                    for row in cy..cy + cside {
+                        let start = row * plane.stride + cx;
+                        best_chroma_pix[i].extend_from_slice(&plane.reconstructed[start..start + cside]);
+                    }
+                }
+            }
+        }
+        if let Some(trial) = winner_tree {
+            for (i, plane) in self.planes[1..].iter_mut().enumerate() {
+                for (row, src) in best_chroma_pix[i].chunks_exact(cside).enumerate() {
+                    let start = (cy + row) * plane.stride + cx;
+                    plane.reconstructed[start..start + cside].copy_from_slice(src);
+                }
+            }
+            best.cost += winner_cost - base_total;
+            best.explicit_chroma = winner_choice;
+            best.transform = trial.tree;
+            best.errors[1] = trial.errors[1];
+            best.errors[2] = trial.errors[2];
+        } else {
+            self.restore(x, y, side, saved);
+        }
     }
 
     fn choose_chroma_mode(&self, x: usize, y: usize, side: usize, luma: u8) -> Option<u8> {
@@ -7861,7 +8140,8 @@ impl<T: Copy + Into<i32>> Picture<'_, T> {
         let refs = match refs {
             Some(refs) => refs,
             None => {
-                fresh = plane.references(x, y, side, self.depth);
+                let smooth = luma && (self.options.still_strong_smooth || super::intra::strong_intra_smoothing());
+                fresh = plane.references_with_smoothing(x, y, side, self.depth, smooth);
                 &fresh
             }
         };
@@ -8046,14 +8326,17 @@ fn search_intra_part(
     depth: u8,
     options: AdaptiveOptions,
 ) -> (IntraMode, SolvedBlock<4>) {
-    let mut top = [(i64::MAX, 35u8, [[0; 4]; 4]); 2];
+    let eval_count = if options.still_full_satd { 4 } else { 2 };
+    let mut top = [(i64::MAX, 35u8, [[0; 4]; 4]); 4];
     if refs.is_constant() {
         let mut sorted = predicted;
         sorted.sort_unstable();
         let value = refs.prediction(sorted[0], true, depth).sample(0, 0);
-        top = std::array::from_fn(|i| (0, sorted[i], [[value; 4]; 4]));
+        for i in 0..eval_count {
+            top[i] = (0, sorted[i.min(2)], [[value; 4]; 4]);
+        }
     } else {
-        // Cover the full angular range sparsely, then check the two best
+        // Cover the full angular range sparsely, then check the top
         // neighborhoods. Only the winners get a full residual trial.
         let mut mask = [0u8, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34]
             .into_iter()
@@ -8073,15 +8356,15 @@ fn search_intra_part(
                 let score =
                     transform::hadamard_cost(residual) + i64::from(!predicted.contains(&mode)) * 8;
                 let trial = (score, mode, prediction);
-                if (score, mode) < (top[0].0, top[0].1) {
-                    top[1] = top[0];
-                    top[0] = trial;
-                } else if (score, mode) < (top[1].0, top[1].1) {
-                    top[1] = trial;
+                if let Some(at) = top[..eval_count].iter().position(|e| (score, mode) < (e.0, e.1)) {
+                    for j in (at + 1..eval_count).rev() {
+                        top[j] = top[j - 1];
+                    }
+                    top[at] = trial;
                 }
             }
             if refine {
-                for (_, mode, _) in top {
+                for &(_, mode, _) in &top[..eval_count] {
                     if (2..=34).contains(&mode) {
                         for candidate in mode.saturating_sub(2).max(2)..=(mode + 2).min(34) {
                             mask |= 1 << candidate;
@@ -8108,22 +8391,36 @@ fn search_intra_part(
         block.cost += q.lambda * mode.bits();
         (mode, block)
     };
-    let [(_, first, a), (_, second, b)] = top;
-    if a == b && Scan::for_mode(4, true, first) == Scan::for_mode(4, true, second) {
-        // Identical samples and scan order give the same residual.
-        let bits = |value| IntraMode { value, predicted }.bits();
-        if bits(second) < bits(first) {
-            return solve(second, b);
+    if eval_count == 2 {
+        let [(_, first, a), (_, second, b), ..] = top;
+        if a == b && Scan::for_mode(4, true, first) == Scan::for_mode(4, true, second) {
+            // Identical samples and scan order give the same residual.
+            let bits = |value| IntraMode { value, predicted }.bits();
+            if bits(second) < bits(first) {
+                return solve(second, b);
+            }
+            return solve(first, a);
         }
-        return solve(first, a);
+        let first = solve(first, a);
+        let second = solve(second, b);
+        if second.1.cost < first.1.cost {
+            return second;
+        }
+        return first;
     }
-    let first = solve(first, a);
-    let second = solve(second, b);
-    if second.1.cost < first.1.cost {
-        second
-    } else {
-        first
+    let mut best: Option<(IntraMode, SolvedBlock<4>)> = None;
+    let mut tried = 0u64;
+    for &(_, mode, prediction) in &top[..eval_count] {
+        if mode >= 35 || tried & (1 << mode) != 0 {
+            continue;
+        }
+        tried |= 1 << mode;
+        let cand = solve(mode, prediction);
+        if best.as_ref().is_none_or(|b| cand.1.cost < b.1.cost) {
+            best = Some(cand);
+        }
     }
+    best.unwrap()
 }
 
 fn solve_block<const N: usize, T: Copy + Into<i32>>(
@@ -8156,9 +8453,15 @@ fn solve_block<const N: usize, T: Copy + Into<i32>>(
         rate.shrink_rate_percent = intra.map_or(0, |policy| policy.shrink);
         rate.chroma_pruning = intra.is_some();
         rate.group_refinement = None;
-        rate.group_search = intra.and_then(|policy| policy.group_strength.map(|strength| {
-            ResidualGroupPolicy { min_side: policy.minimum_side.max(8), planes: 3, strength }
-        }));
+        rate.group_search = intra
+            .and_then(|policy| policy.group_strength.map(|strength| {
+                ResidualGroupPolicy { min_side: policy.minimum_side.max(8), planes: 3, strength }
+            }))
+            .or_else(|| (options.still_trellis_strength > 0).then_some(ResidualGroupPolicy {
+                min_side: if options.still_trellis_all_scans { 4 } else { 8 },
+                planes: 3,
+                strength: options.still_trellis_strength,
+            }));
         rate.low_frequency_trial = None;
     }
     if let Some(policy) = intra {
@@ -9558,10 +9861,12 @@ fn solve_prepared_residual_into<const N: usize>(
         }
         (None, None) => None,
     };
+    let still_trellis = (options.still_trellis_strength > 0)
+        .then(|| (super::residual::LiveTrellis::still(), options.still_trellis_all_scans));
     let mut baseline = [[0; N]; N];
     let mut trial_levels = [const { transform::VariantSlot::empty() }; 8];
     transform::quantize_variants_into(
-        residual, scale, options.picture, default_kind, depth, rdoq, scan, ac, group, trial.staged, trial.targeted, options.scaling, suffix, suffix_rate, shrink_rate, group_refinement, low_frequency, group_search.as_ref(),
+        residual, scale, options.picture, default_kind, depth, rdoq, scan, ac, group, trial.staged, trial.targeted, options.scaling, suffix, suffix_rate, shrink_rate, group_refinement, low_frequency, group_search.as_ref(), still_trellis,
         &mut baseline, prepared_ref, options.temporal_ac_bias, &mut trial_levels,
     );
     let bounded = ceiling != i64::MAX && N > 4;
@@ -11228,6 +11533,88 @@ pub(super) fn wpp_policy() -> Option<WppPolicy> {
 
 pub(super) fn wpp_enabled() -> bool {
     wpp_policy().is_some()
+}
+
+fn compute_still_variance_aq<T: Copy + Into<i32>>(
+    planes: &[Plane<'_, T>; 3],
+    [padded_w, padded_h]: [usize; 2],
+    depth: u8,
+    strength_tenths: i16,
+    max_range: i8,
+) -> (usize, Vec<i8>) {
+    let cols = padded_w.div_ceil(16);
+    let rows = padded_h.div_ceil(16);
+    let shift = 2 * i32::from(depth - 8);
+    let mut energies = Vec::with_capacity(cols * rows);
+    let mut sum_energy = 0.0f64;
+
+    let sub_var_8x8 = |plane: &Plane<'_, T>, bx: usize, by: usize| -> f64 {
+        let mut s = 0i64;
+        let mut sq = 0i64;
+        for dy in 0..8 {
+            for dx in 0..8 {
+                let v = i64::from(plane.original(bx + dx, by + dy));
+                s += v;
+                sq += v * v;
+            }
+        }
+        let var = ((64 * sq - s * s).max(0) >> shift) as f64 / (64.0 * 64.0);
+        var
+    };
+    let sub_var_4x4 = |plane: &Plane<'_, T>, bx: usize, by: usize| -> f64 {
+        let mut s = 0i64;
+        let mut sq = 0i64;
+        for dy in 0..4 {
+            for dx in 0..4 {
+                let v = i64::from(plane.original(bx + dx, by + dy));
+                s += v;
+                sq += v * v;
+            }
+        }
+        let var = ((16 * sq - s * s).max(0) >> shift) as f64 / (16.0 * 16.0);
+        var
+    };
+
+    for by in 0..rows {
+        for bx in 0..cols {
+            let x0 = bx * 16;
+            let y0 = by * 16;
+            // Average 8x8 luma sub-block variance (spatial variance AQ) + chroma variance.
+            let y_var = 0.25
+                * (sub_var_8x8(&planes[0], x0, y0)
+                    + sub_var_8x8(&planes[0], x0 + 8, y0)
+                    + sub_var_8x8(&planes[0], x0, y0 + 8)
+                    + sub_var_8x8(&planes[0], x0 + 8, y0 + 8));
+            let cx0 = x0 / 2;
+            let cy0 = y0 / 2;
+            let cb_var = 0.25
+                * (sub_var_4x4(&planes[1], cx0, cy0)
+                    + sub_var_4x4(&planes[1], cx0 + 4, cy0)
+                    + sub_var_4x4(&planes[1], cx0, cy0 + 4)
+                    + sub_var_4x4(&planes[1], cx0 + 4, cy0 + 4));
+            let cr_var = 0.25
+                * (sub_var_4x4(&planes[2], cx0, cy0)
+                    + sub_var_4x4(&planes[2], cx0 + 4, cy0)
+                    + sub_var_4x4(&planes[2], cx0, cy0 + 4)
+                    + sub_var_4x4(&planes[2], cx0 + 4, cy0 + 4));
+            let ac_energy = (y_var + 0.25 * (cb_var + cr_var)).max(1.0);
+            let log_e = ac_energy.log2();
+            energies.push(log_e);
+            sum_energy += log_e;
+        }
+    }
+    let mean_e = if energies.is_empty() {
+        0.0
+    } else {
+        sum_energy / energies.len() as f64
+    };
+    let strength = f64::from(strength_tenths) / 10.0;
+    let limit = i32::from(max_range.max(0));
+    let deltas = energies
+        .into_iter()
+        .map(|e| (strength * (e - mean_e)).round().clamp(-limit as f64, limit as f64) as i8)
+        .collect();
+    (cols, deltas)
 }
 
 fn psy_rd_strength() -> i64 {

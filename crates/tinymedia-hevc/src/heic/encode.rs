@@ -326,6 +326,9 @@ pub(super) struct Syntax {
     pub p_slice_chroma: bool,
     pub b_slice_chroma: bool,
     pub scaling: transform::ScalingSet,
+    pub strong_smooth: bool,
+    pub deblock_offsets: [i8; 2],
+    pub still_qp_group_depth: u32,
 }
 
 impl Default for Syntax {
@@ -349,6 +352,9 @@ impl Default for Syntax {
             p_slice_chroma: false,
             b_slice_chroma: false,
             scaling: Default::default(),
+            strong_smooth: false,
+            deblock_offsets: [0; 2],
+            still_qp_group_depth: 0,
         }
     }
 }
@@ -458,7 +464,7 @@ pub(super) fn configuration(
     }
     sps.bit(false); // No long-term references.
     sps.bit(syntax.video && super::temporal_motion::TemporalMotionPolicy::get().is_some());
-    sps.bit(super::intra::strong_intra_smoothing());
+    sps.bit(syntax.strong_smooth || super::intra::strong_intra_smoothing());
     sps.bit(true); // VUI.
     sps.fixed(2, 0); // No aspect ratio or overscan fields.
     sps.bit(true); // Video signal information.
@@ -587,9 +593,13 @@ fn picture_parameters(
     pps.bit(syntax.adaptive_qp);
     if syntax.adaptive_qp {
         let group_id = if id == KEY_PPS { 0 } else { id };
-        let group_depth = syntax.video.then(super::adaptive::quantization_groups).flatten()
-            .filter(|policy| policy.applies(group_id))
-            .map_or(0, super::adaptive::QuantizationGroups::depth);
+        let group_depth = if syntax.video {
+            super::adaptive::quantization_groups()
+                .filter(|policy| policy.applies(group_id))
+                .map_or(0, super::adaptive::QuantizationGroups::depth)
+        } else {
+            syntax.still_qp_group_depth
+        };
         pps.unsigned(group_depth + u32::from(syntax.ctu_log > 5));
     }
     pps.signed(i32::from(options.chroma_qp_offsets[0]));
@@ -603,8 +613,8 @@ fn picture_parameters(
     pps.bit(syntax.video); // Repeat pictures can turn off deblocking.
     pps.bit(!options.deblock);
     if options.deblock {
-        pps.signed(0); // Beta offset.
-        pps.signed(0); // Tc offset.
+        pps.signed(i32::from(syntax.deblock_offsets[0])); // Beta offset.
+        pps.signed(i32::from(syntax.deblock_offsets[1])); // Tc offset.
     }
     pps.bit(scaling.is_some());
     if let Some(scaling) = scaling {
