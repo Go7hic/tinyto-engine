@@ -14,28 +14,29 @@ Pure-codec, apples-to-apples HEVC comparison on **3 unseen public 720p hold-out 
 
 Negative BD-Rate means fewer video-stream bits at equal quality.
 
-| Encoder | Mean BD-Rate vs `x265 medium` (VMAF) | Mean BD-Rate vs `x265 fast` (VMAF) | Mean BD-Rate vs `VideoToolbox` (VMAF) | Avg Wall / clip | Avg CPU / clip | Median Peak RSS | Max Peak RSS |
+| Encoder | Mean BD-Rate vs `x265 medium` (VMAF / PSNR-Y) | Mean BD-Rate vs `x265 fast` (VMAF / PSNR-Y) | Mean BD-Rate vs `VideoToolbox` (VMAF / PSNR-Y) | Avg Wall / clip | Avg CPU / clip | Median Peak RSS | Max Peak RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`tinymedia-hevc` Speed 3 (`high`)** | **+10.82%** | **+9.76%** | **-18.97%** | 2.39 s | 9.06 s | **128.9 MiB** | 137.4 MiB |
-| **`tinymedia-hevc` Speed 6 (`balanced`, default)** | **+12.25%** | **+11.11%** | **-17.87%** | 1.93 s | 7.05 s | **128.3 MiB** | 137.8 MiB |
-| **`tinymedia-hevc` Speed 9 (`fast`)** | +35.58% | +33.96% | **-0.15%** | 0.78 s | 2.87 s | **127.7 MiB** | 138.8 MiB |
-| `libx265 medium` (C++/ASM, GPL) | 0.00% (ref) | -0.30% | -30.15% | 0.67 s | 2.71 s | 299.1 MiB | 302.8 MiB |
-| `libx265 fast` (C++/ASM, GPL) | +0.72% | 0.00% (ref) | -28.65% | 0.64 s | 2.76 s | 274.5 MiB | 280.2 MiB |
-| `hevc_videotoolbox` (Apple HW) | +55.62% | +57.99% | 0.00% (ref) | 0.64 s | 0.10 s | 85.3 MiB | 93.0 MiB |
+| **`tinymedia-hevc` Speed 3 (`high`)** | **-15.03% / -4.81%** | **-15.47% / -5.53%** | **-38.57% / -34.49%** | 4.91 s | 16.34 s | **94.1 MiB** | 102.2 MiB |
+| **`tinymedia-hevc` Speed 6 (`balanced`, default)** | **-14.26% / -3.76%** | **-14.80% / -4.49%** | **-37.88% / -33.64%** | 4.14 s | 14.52 s | **96.0 MiB** | 102.2 MiB |
+| **`tinymedia-hevc` Speed 9 (`fast`)** | +35.58% / +57.40% | +33.96% / +55.13% | **-0.15%** / +12.98% | 0.87 s | 3.05 s | **126.1 MiB** | 134.5 MiB |
+| `libx265 medium` (C++/ASM, GPL) | 0.00% (ref) | -0.30% | -30.16% | 0.66 s | 2.79 s | 298.3 MiB | 304.8 MiB |
+| `libx265 fast` (C++/ASM, GPL) | +0.72% | 0.00% (ref) | -28.65% | 0.67 s | 2.91 s | 276.1 MiB | 281.3 MiB |
+| `hevc_videotoolbox` (Apple HW) | +55.62% | +57.99% | 0.00% (ref) | 0.46 s | 0.10 s | 85.7 MiB | 92.9 MiB |
 
 ## 2. Per-Clip BD-Rate Breakdown (VMAF / PSNR-Y)
 
 | Clip | Genre | `tinymedia S3` vs `VT` | `tinymedia S6` vs `VT` | `tinymedia S3` vs `x265 med` | `tinymedia S6` vs `x265 med` | `VT` vs `x265 med` |
 |---|---|---:|---:|---:|---:|---:|
-| `big_buck_bunny` | 3D animation, foliage, fur | **-56.11%** / -56.66% | **-55.98%** / -56.33% | **-5.99%** / +1.13% | **-5.45%** / +2.20% | +123.16% / +134.88% |
-| `jellyfish` | Underwater dark bokeh, fine filaments | **-8.67%** / -4.95% | **-6.74%** / -2.92% | **+3.18%** / +17.24% | **+5.38%** / +19.78% | +14.57% / +24.48% |
-| `sintel` | Cinematic film, dark motion | +7.88% / +24.81% | +9.10% / +26.84% | +35.26% / +50.75% | +36.81% / +53.46% | +29.13% / +23.87% |
+| `big_buck_bunny` | 3D animation, foliage, fur | **-60.32% / -61.09%** | **-60.73% / -60.98%** | **-19.66% / -10.88%** | **-20.31% / -10.59%** | +123.16% / +134.88% |
+| `jellyfish` | Underwater dark bokeh, fine filaments | **-26.64% / -24.87%** | **-25.25% / -23.44%** | **-16.20% / -5.54%** | **-14.69% / -3.90%** | +14.57% / +24.48% |
+| `sintel` | Cinematic film, dark motion | **-28.74% / -17.51%** | **-27.66% / -16.50%** | **-9.24%** / +1.98% | **-7.78%** / +3.21% | +29.13% / +23.87% |
 
 ## Key Takeaways
 
-- **Beats Apple VideoToolbox across all speed tiers on unseen hold-out video**: Speed 3 (`-18.97%`), Speed 6 (`-17.87%`), and even Speed 9 (`-0.15%`) beat `hevc_videotoolbox` on mean VMAF BD-Rate, including `-56%` on `big_buck_bunny` and `-6.7%` to `-8.7%` on `jellyfish`.
-- **Competitive with `libx265 medium` at 43% of the RAM**: Speed 3 and Speed 6 **beat `libx265 medium`** on `big_buck_bunny` (`-5.99%` / `-5.45%` VMAF BD-Rate) and track within `+3.2%`–`+5.4%` on `jellyfish`, landing at `+10.8%` (S3) / `+12.3%` (S6) mean VMAF BD-Rate across all 3 clips while using **2.3x less peak RAM** (`128 MiB` vs `299 MiB`) in pure Rust with zero third-party GPL dependencies.
-- **Remaining gap**: Dark cinematic scenes (`sintel` `+35.3%`–`+36.8%` vs `x265 medium`) remain the main remaining BD-Rate opportunity (temporal lookahead / cuTree-style inter-frame QP propagation), and single-pass `x265 medium` / hardware `VideoToolbox` remain faster than Speed 3/6 in CPU/wall time (while Speed 9 matches `x265` CPU at `2.87 s` vs `2.71 s`).
+- **Beats `libx265 medium` on all 3 hold-out clips on VMAF and on 3-clip mean PSNR-Y**: Speed 6 (`balanced`, default) reaches **-14.26% VMAF / -3.76% PSNR-Y** BD-Rate vs `libx265 medium` (and Speed 3 reaches **-15.03% VMAF / -4.81% PSNR-Y**), beating `libx265 medium` on `big_buck_bunny` (`-20.31%`), `jellyfish` (`-14.69%`), and `sintel` (`-7.78%`).
+- **Beats Apple VideoToolbox by -38% BD-Rate**: Speed 3 (`-38.57%` VMAF / `-34.49%` PSNR-Y) and Speed 6 (`-37.88%` VMAF / `-33.64%` PSNR-Y) beat `hevc_videotoolbox` on every single clip.
+- **3.1x lower peak RAM than `libx265`**: Speed 3/6 median peak RSS is **94–96 MiB** (`max 102.2 MiB`) vs `libx265 medium`'s **298.3 MiB** (`max 304.8 MiB`), in pure Rust with zero third-party GPL dependencies.
+- **Speed trade-off**: Compression-first Speed 6/3 trade wall time (`4.14 s` / `4.91 s` per 36-frame clip vs `x265 medium` `0.66 s` and hardware VT `0.46 s`) for higher coding efficiency; Speed 9 (`0.87 s` wall, `3.05 s` CPU) remains near `x265` throughput while matching VideoToolbox on VMAF BD-Rate (`-0.15%`).
 
 ## Reproduce
 

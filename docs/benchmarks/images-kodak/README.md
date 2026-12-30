@@ -21,22 +21,23 @@ Every lossless output is decoded independently (`dwebp`, `djxl`, `ffmpeg`) to ra
 
 | Format | Test Encoder | Reference Encoder | Mean BD-Rate (PSNR) | Mean BD-Rate (SSIM) | Notes |
 |---|---|---|---:|---:|---|
+| **HEIC Lossy** | **`tinyheic`** | `Apple ImageIO` (`sips q 45..88`) | **-13.91%** | **-12.78%** | Beats Apple ImageIO on BOTH PSNR and SSIM across all 4 images (HM-calibrated still $\lambda$, `LiveTrellis` RDOQ, 6-mode MPM intra + 5-mode chroma RDO, spatial variance AQ) |
 | **WebP Lossy** | **`tinywebp`** | `cwebp` (`-q 40,60,75,88`) | **-5.70%** | **-7.09%** | Beats `cwebp` on BOTH PSNR and SSIM across all 4 images (SNS variance AQ + quantizer-scaled loop filter + SSIM-weighted RDO) |
 | **JXL Lossy** | **`tinyjxl` (`VarDCT`)** | `cjxl -e 7` (`-d 0.25..2.0`) | **-16.31%** | +4.67% | Beats `cjxl -e 7` on PSNR via 2-pass closed-loop RDOQ + exact inverse Gaborish; `cjxl` retains slight SSIM edge via butteraugli tuning |
-| HEIC Lossy | `tinyheic` | `Apple ImageIO` (`sips q 45..88`) | +8.61% | +4.21% | Pure Rust vs Apple hardware/system encoder at matched quality |
 
 ### Per-Image Lossy BD-Rate Detail
 
-| Image | `tinywebp` vs `cwebp` (PSNR / SSIM) | `tinyjxl` vs `cjxl -e 7` (PSNR / SSIM) | `tinyheic` vs `Apple ImageIO` (PSNR / SSIM) |
+| Image | `tinyheic` vs `Apple ImageIO` (PSNR / SSIM) | `tinywebp` vs `cwebp` (PSNR / SSIM) | `tinyjxl` vs `cjxl -e 7` (PSNR / SSIM) |
 |---|---:|---:|---:|
-| `kodim01.png` | **-5.15% / -5.68%** | **-16.91%** / +2.06% | +8.07% / +3.21% |
-| `kodim04.png` | **-9.15% / -7.97%** | **-19.84%** / +3.57% | +5.67% / +8.04% |
-| `kodim05.png` | **-6.03% / -6.71%** | **-13.75%** / +8.31% | +10.87% / +5.32% |
-| `kodim08.png` | **-2.48% / -8.00%** | **-14.74%** / +4.76% | +9.82% / +0.25% |
+| `kodim01.png` | **-12.82% / -11.08%** | **-5.15% / -5.68%** | **-16.91%** / +2.06% |
+| `kodim04.png` | **-17.49% / -11.64%** | **-9.15% / -7.97%** | **-19.84%** / +3.57% |
+| `kodim05.png` | **-12.73% / -12.82%** | **-6.03% / -6.71%** | **-13.75%** / +8.31% |
+| `kodim08.png` | **-12.60% / -15.59%** | **-2.48% / -8.00%** | **-14.74%** / +4.76% |
 
 ## Key Takeaways
 
-- **`tinywebp` beats `cwebp` in both lossless and lossy**: Lossless beats `cwebp -lossless -z 9` on **6/6 Kodak PNGs** (`-0.99%` total) while running **12.0x faster**; lossy beats `cwebp` on **both PSNR (`-5.70%`) and SSIM (`-7.09%`)** BD-Rate across all 4 images.
+- **`tinyheic` beats Apple ImageIO by -13.9% PSNR / -12.8% SSIM BD-Rate** across 4/4 Kodak images, with 16/16 verified by both `sips` and `ffmpeg -v error -xerror`.
+- **`tinywebp` beats `cwebp` in both lossless and lossy**: Lossless beats `cwebp -lossless -z 9` on **6/6 Kodak PNGs** (`-0.99%` total) while running **12.0x faster**; lossy beats `cwebp` on **both PSNR (`-5.70%`) and SSIM (`-7.09%`)** BD-Rate across 4/4 images.
 - **`tinyjxl` beats `cjxl -d 0 -e 7` in lossless (`-0.76%`)** (5/6 Kodak images smaller, exact `djxl` RGBA verified) and achieves **-16.31% PSNR BD-Rate** (`+4.67%` SSIM) vs `cjxl -e 7` on VarDCT.
 
 ## Reproduce

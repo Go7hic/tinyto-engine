@@ -7,7 +7,7 @@ jxl,kodim01.png,cjxl_e7,tinyjxl,-16.91,2.06
 jxl,kodim04.png,cjxl_e7,tinyjxl,-19.84,3.57
 jxl,kodim05.png,cjxl_e7,tinyjxl,-13.75,8.31
 jxl,kodim08.png,cjxl_e7,tinyjxl,-14.74,4.76
-heic,kodim01.png,apple_imageio,tinyheic,8.07,3.21
-heic,kodim04.png,apple_imageio,tinyheic,5.67,8.04
-heic,kodim05.png,apple_imageio,tinyheic,10.87,5.32
-heic,kodim08.png,apple_imageio,tinyheic,9.82,0.25
+heic,kodim01.png,apple_imageio,tinyheic,-12.82,-11.08
+heic,kodim04.png,apple_imageio,tinyheic,-17.49,-11.64
+heic,kodim05.png,apple_imageio,tinyheic,-12.73,-12.82
+heic,kodim08.png,apple_imageio,tinyheic,-12.6,-15.59
