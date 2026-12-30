@@ -585,6 +585,16 @@ pub(crate) fn encode_pass_with_abort(
     let group = group.min(crate::heic::longest_reordered_interval(
         settings.width.next_multiple_of(8) as usize * settings.height.next_multiple_of(8) as usize,
     ));
+    let group = if anchor_groups.is_empty() {
+        let max_gop_span = crate::preset::tuning_var("R499_MAX_GOP_SPAN")
+            .ok()
+            .and_then(|value| value.parse::<u8>().ok())
+            .filter(|&span| (4..=32).contains(&span))
+            .unwrap_or(group);
+        group.min(max_gop_span)
+    } else {
+        group
+    };
     let nominal_span = nominal_span.min(group);
     if anchor_groups.iter().any(|entry| entry.frames > group) {
         return Err(EncodeError::Y4m("anchor interval exceeds the HEVC level's picture buffer"));

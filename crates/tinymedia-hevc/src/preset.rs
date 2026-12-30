@@ -891,8 +891,8 @@ const SMOOTH_BOKEH_DEFAULTS: &[(&str, &str)] = &[
     ("R108_PM_METRIC", "1"),
     ("R108_PM_RADIUS", "16"),
     ("R108_P_CHROMA", "0"),
-    ("R108_SKIP_B", "12"),
-    ("R108_SKIP_P", "8"),
+    ("R108_SKIP_B", "0"),
+    ("R108_SKIP_P", "0"),
     ("R108_SPLIT", "16"),
     ("R108_TAIL", "-1"),
     ("R108_TU8", "1"),
@@ -956,11 +956,10 @@ const SMOOTH_BOKEH_DEFAULTS: &[(&str, &str)] = &[
     ("R121_LEAF_PREVIEW", "8,2800,8750,once"),
     ("R121_SPARSE_IDCT", "6"),
     ("R122_ZERO_RESIDUAL", "4,8,8,3"),
-    ("R125_COARSE_B", "48,64,10"),
+    ("R125_COARSE_B", "96,64,10"),
     ("R125_RATE_PREFIX", "1"),
     ("R127_PREVIEW_SEEDS", "1"),
     ("R128_B_CU_RATE", "6,3"),
-    ("R128_B_TILE_AQ", "400,1,4,12"),
     ("R130_B_NEON_GRID", "1"),
     ("R132_SAO_MERGE", "15,10"),
     ("R135_B_WIDE_GRID", "1"),
@@ -1007,8 +1006,10 @@ const SMOOTH_BOKEH_DEFAULTS: &[(&str, &str)] = &[
     ("R213_B_CALLER_LARGEST", "1"),
     ("R213_B_SHARED", "1"),
     ("R118_FLAT_QP", "1"),
-    ("R496_ROLE_RD_WEIGHT", "7,6,8,10"),
+    ("R496_ROLE_RD_WEIGHT", "3,3,4,5"),
     ("R498_B_PYRAMID_QP", "0,1,2,3"),
+    ("R499_MAX_GOP_SPAN", "8"),
+    ("R159_ANCHOR_SPLIT", "8,4,220,100,50,0,full"),
     ("R219_KEY_CHROMA", "0,0"),
     ("R221_CARRIED_LEAF_REPAIR", "1,5,structure"),
     ("R221_CARRY_AFTER", "16"),
@@ -1017,7 +1018,9 @@ const SMOOTH_BOKEH_DEFAULTS: &[(&str, &str)] = &[
     ("R238_SKIP_DISTORTION", "14,3300,2200,8000,5000"),
     ("R239_TERMINAL_QP", "0"),
     ("R250_CTU", "64"),
-    ("R250_WIDE_B", "12,9,7000,3200,15500,12000"),
+    ("R250_WIDE_B", "12,16,7000,3200,15500,12000"),
+    ("R254_WIDE_ANCHOR", "2,16,7000,3200,13000,10000"),
+    ("R260_B_RECT_RESIDUAL", "14,16,1200,1200,4,4"),
     ("R251_FULL_SAO", "15,80,150,both"),
     ("R267_EDGE_MOTION", "14,10"),
     ("R268_P_EDGE", "10"),
@@ -1189,19 +1192,51 @@ impl Preset {
             set_default("R118_B_REFERENCES", "1");
         }
 
-        // General HEVC rate-distortion calibration (HM/x265-aligned per-role lambda,
-        // calibrated Psy-RD, 4-level hierarchical B-frame QP pyramid, 64x64 CTU,
-        // and clean flat-base quantization with contrast/tile AQ) for camera video.
+        // General HEVC rate-distortion calibration for camera video:
+        // 1. Disable pre-merge co-located zero-MV copy skip (`copy_error_budget`) so
+        //    panning/moving smooth regions evaluate spatial merge-skip and bi-pred ME
+        //    instead of locking into stale co-located L0 pixels.
+        // 2. Disable unbalanced high-contrast B-frame QP/lambda penalties (`R127_B_CONTRAST`,
+        //    `R128_B_TILE_AQ`) which coarsen edges/textures without flat-area compensation.
+        // 3. Calibrate per-role Lagrangian multiplier (`R496_ROLE_RD_WEIGHT`) to the standard HEVC
+        //    hierarchical B-pyramid weights (`scale^2/2048` raw lambda -> 3-5% effective).
+        // 4. Cap max anchor interval at 8 frames (`R499_MAX_GOP_SPAN`) so 720p/sub-1080p
+        //    B-hierarchies avoid 15-16 frame temporal drift while keeping adaptive splits.
         let is_camera = profile != ContentProfile::ScreenRecording;
         if is_camera {
-            set_default("R496_ROLE_RD_WEIGHT", "7,6,8,10");
+            let role_rd = if speed <= 3 {
+                "3,3,4,5"
+            } else if speed <= 6 {
+                "4,3,5,6"
+            } else if speed == 7 {
+                "5,4,6,8"
+            } else {
+                "7,6,8,10"
+            };
+            set_default("R496_ROLE_RD_WEIGHT", role_rd);
             set_default("R118_FLAT_QP", "1");
+            if speed <= 7 {
+                set_default("R127_B_CONTRAST", "off");
+                set_default("R128_B_TILE_AQ", "off");
+                set_default("R108_SKIP_B", "0");
+                set_default("R108_SKIP_P", "0");
+                set_default("R403_B_SKIP_LUMA", "off");
+            }
             if !long_anchor_eligible(adaptive_rate, eff_preset, profile, stats, frame_width, frame_height) {
                 set_default("R498_B_PYRAMID_QP", "0,1,2,3");
+                if speed <= 7 {
+                    set_default("R499_MAX_GOP_SPAN", "8");
+                }
+            }
+            if speed <= 6 {
+                set_default("R125_COARSE_B", "96,64,10");
+                set_default("R267_EDGE_MOTION", "14,10");
+                set_default("R268_P_EDGE", "10");
             }
             if frame_width >= 128 && frame_height >= 128 && speed <= 7 {
                 set_default("R250_CTU", "64");
-                set_default("R250_WIDE_B", "12,9,7000,3200,15500,12000");
+                set_default("R250_WIDE_B", "12,16,7000,3200,15500,12000");
+                set_default("R254_WIDE_ANCHOR", "2,16,7000,3200,13000,10000");
                 set_default("R272_WIDE_P", "2,16,7000,3200,13000,10000");
             }
         }
@@ -1210,9 +1245,12 @@ impl Preset {
         match speed {
             1 => {
                 set_default("R109_BSEARCH", "64");
+                set_default("R120_B_EXACT", "2");
+                set_default("R120_B_EXACT_STAGE", "3");
                 set_default("R491_RSKIP", "0,0,0");
                 set_default("R492_HEX_ME", "0");
                 set_default("R119_P_RQT_DEPTH", "2");
+                set_default("R260_B_RECT_RESIDUAL", "14,16,1200,1200,4,4");
                 set_default("R469_B_MERGE_LIMIT", "5");
                 set_default("R469_B_MERGE_ROLES", "14");
                 set_default("R400_P_MERGE_LIMIT", "5");
@@ -1222,10 +1260,13 @@ impl Preset {
                 set_default("R493_PSY_RD", if is_camera { "44" } else { "12" });
             }
             2 => {
-                set_default("R109_BSEARCH", "48");
+                set_default("R109_BSEARCH", "64");
+                set_default("R120_B_EXACT", "2");
+                set_default("R120_B_EXACT_STAGE", "3");
                 set_default("R491_RSKIP", "0,0,0");
                 set_default("R492_HEX_ME", "0");
                 set_default("R119_P_RQT_DEPTH", "2");
+                set_default("R260_B_RECT_RESIDUAL", "14,16,1200,1200,4,4");
                 set_default("R469_B_MERGE_LIMIT", "5");
                 set_default("R469_B_MERGE_ROLES", "14");
                 set_default("R400_P_MERGE_LIMIT", "5");
@@ -1235,11 +1276,15 @@ impl Preset {
                 set_default("R493_PSY_RD", if is_camera { "44" } else { "12" });
             }
             3 => {
-                // High default: full ME, no RSKIP, depth-2 inter RQT, 5-cand merge, TMVP, CTU64.
-                set_default("R109_BSEARCH", "48");
+                // High default: full ME, no RSKIP, depth-2 inter RQT, 2-round exact B-ME,
+                // rectangular inter partitions, 5-cand merge, TMVP, CTU64.
+                set_default("R109_BSEARCH", "64");
+                set_default("R120_B_EXACT", "2");
+                set_default("R120_B_EXACT_STAGE", "3");
                 set_default("R491_RSKIP", "0,0,0");
                 set_default("R492_HEX_ME", "0");
                 set_default("R119_P_RQT_DEPTH", "2");
+                set_default("R260_B_RECT_RESIDUAL", "14,16,1200,1200,4,4");
                 set_default("R469_B_MERGE_LIMIT", "5");
                 set_default("R469_B_MERGE_ROLES", "14");
                 set_default("R400_P_MERGE_LIMIT", "5");
@@ -1249,16 +1294,20 @@ impl Preset {
                 set_default("R493_PSY_RD", if is_camera { "44" } else { "12" });
             }
             4 => {
-                set_default("R109_BSEARCH", "48");
+                set_default("R109_BSEARCH", "64");
+                set_default("R120_B_EXACT", "2");
+                set_default("R120_B_EXACT_STAGE", "3");
                 set_default("R109_BSPLIT", "7");
+                set_default("R119_P_RQT_DEPTH", "2");
+                set_default("R260_B_RECT_RESIDUAL", "14,16,1200,1200,4,4");
                 set_default("R469_B_MERGE_LIMIT", "5");
                 set_default("R469_B_MERGE_ROLES", "14");
                 set_default("R400_P_MERGE_LIMIT", "5");
                 set_default("R169_COMPOUND_REFIT", "15");
                 set_default("R270_TMVP", "14,l1,search");
                 set_default("R270_TMVP_SEEDS", "1");
-                set_default("R491_RSKIP", "10,1,14");
-                set_default("R492_HEX_ME", "1,16,24");
+                set_default("R491_RSKIP", "0,0,0");
+                set_default("R492_HEX_ME", "0");
                 set_default("R493_PSY_RD", if is_camera { "44" } else { "12" });
                 if balanced_camera {
                     set_default("R115_INTER_Y", "150");
@@ -1266,16 +1315,20 @@ impl Preset {
                 }
             }
             5 => {
-                set_default("R109_BSEARCH", "48");
+                set_default("R109_BSEARCH", "64");
+                set_default("R120_B_EXACT", "2");
+                set_default("R120_B_EXACT_STAGE", "3");
                 set_default("R109_BSPLIT", "7");
+                set_default("R119_P_RQT_DEPTH", "2");
+                set_default("R260_B_RECT_RESIDUAL", "14,16,1200,1200,4,4");
                 set_default("R469_B_MERGE_LIMIT", "5");
                 set_default("R469_B_MERGE_ROLES", "14");
                 set_default("R400_P_MERGE_LIMIT", "5");
                 set_default("R169_COMPOUND_REFIT", "15");
                 set_default("R270_TMVP", "14,l1,search");
                 set_default("R270_TMVP_SEEDS", "1");
-                set_default("R491_RSKIP", "10,1,14");
-                set_default("R492_HEX_ME", "1,16,24");
+                set_default("R491_RSKIP", "0,0,0");
+                set_default("R492_HEX_ME", "0");
                 set_default("R493_PSY_RD", if is_camera { "44" } else { "12" });
                 if balanced_camera {
                     set_default("R115_INTER_Y", "150");
@@ -1283,13 +1336,16 @@ impl Preset {
                 }
             }
             6 => {
-                // Balanced default: compression-first tier with 2-ref B-search, exact B-RDO,
-                // intra-in-B, TMVP, 5-candidate merge, GPB compound refit, CTU64, and full split search.
-                set_default("R109_BSEARCH", "48");
-                set_default("R120_B_EXACT", "1");
-                set_default("R120_B_EXACT_STAGE", "2");
+                // Balanced default: compression-first tier with full 2-ref B-search, 2-round exact
+                // B-RDO, rectangular inter partitions, depth-2 RQT, intra-in-B, TMVP, 5-cand merge,
+                // GPB compound refit, CTU64 (with anchor 64x64 skip), and full split search.
+                set_default("R109_BSEARCH", "64");
+                set_default("R120_B_EXACT", "2");
+                set_default("R120_B_EXACT_STAGE", "3");
                 set_default("R118_B_REFERENCES", "2");
                 set_default("R109_BSPLIT", "7");
+                set_default("R119_P_RQT_DEPTH", "2");
+                set_default("R260_B_RECT_RESIDUAL", "14,16,1200,1200,4,4");
                 set_default("R469_B_MERGE_LIMIT", "5");
                 set_default("R469_B_MERGE_ROLES", "14");
                 set_default("R400_P_MERGE_LIMIT", "5");
@@ -1300,8 +1356,8 @@ impl Preset {
                 set_default("R169_COMPOUND_REFIT", "15");
                 set_default("R270_TMVP", "14,l1,search");
                 set_default("R270_TMVP_SEEDS", "1");
-                set_default("R491_RSKIP", "10,1,14");
-                set_default("R492_HEX_ME", "1,16,24");
+                set_default("R491_RSKIP", "0,0,0");
+                set_default("R492_HEX_ME", "0");
                 set_default("R493_PSY_RD", if is_camera { "44" } else { "12" });
                 if balanced_camera {
                     set_default("R115_INTER_Y", "150");
@@ -1428,6 +1484,12 @@ impl Preset {
             // the following pictures fit the 64 MiB scheduling budget.
             set_default("R117_REFERENCES", "anchor");
             set_default("R159_ANCHOR_SPLIT", "8,8,100,100,3,0,full,12");
+        } else if is_camera && speed <= 7 {
+            // With max B-pyramid span capped at 8 frames, require a realistic 2.2x
+            // anchor cost multiplier and >=5% proxy gain before splitting an 8-frame
+            // dyadic hierarchy, preserving adaptive splits for scene cuts/bursts
+            // without over-splitting continuous motion into 4+4/5+3 sub-groups.
+            set_default("R159_ANCHOR_SPLIT", "8,4,220,100,50,0,full");
         } else {
             set_default("R159_ANCHOR_SPLIT", "8,4,100,100,3,0,full");
         }
@@ -1646,7 +1708,7 @@ mod camera_search_tests {
             let table = preset.video_tuning_with_speed(speed, 6, width, height, stats, false);
             let get = |key: &str| table.values.get(key).map(String::as_str);
             assert_eq!(get("R118_B_REFERENCES"), Some(refs));
-            assert_eq!(get("R120_B_EXACT"), Some(if refs == "2" { "1" } else { "0" }));
+            assert_eq!(get("R120_B_EXACT"), Some(if refs == "2" { "2" } else { "0" }));
             assert_eq!(get("R388_BANDS"), Some(bands));
             assert_eq!(get("R270_TMVP").is_some(), tmvp);
         }
@@ -1700,16 +1762,24 @@ mod camera_search_tests {
         assert_eq!(get(3, "R491_RSKIP").as_deref(), Some("0,0,0"));
         assert_eq!(get(3, "R492_HEX_ME").as_deref(), Some("0"));
         assert_eq!(get(3, "R250_CTU").as_deref(), Some("64"));
-        assert_eq!(get(5, "R491_RSKIP").as_deref(), Some("10,1,14"));
-        assert_eq!(get(6, "R109_BSEARCH").as_deref(), Some("48"));
+        assert_eq!(get(3, "R496_ROLE_RD_WEIGHT").as_deref(), Some("3,3,4,5"));
+        assert_eq!(get(5, "R491_RSKIP").as_deref(), Some("0,0,0"));
+        assert_eq!(get(6, "R109_BSEARCH").as_deref(), Some("64"));
         assert_eq!(get(6, "R117_B_INTER_ONLY").as_deref(), Some("0"));
         assert_eq!(get(6, "R118_B_REFERENCES").as_deref(), Some("2"));
         assert_eq!(get(6, "R250_CTU").as_deref(), Some("64"));
-        assert_eq!(get(6, "R496_ROLE_RD_WEIGHT").as_deref(), Some("7,6,8,10"));
+        assert_eq!(get(6, "R254_WIDE_ANCHOR").as_deref(), Some("2,16,7000,3200,13000,10000"));
+        assert_eq!(get(6, "R496_ROLE_RD_WEIGHT").as_deref(), Some("4,3,5,6"));
         assert_eq!(get(6, "R498_B_PYRAMID_QP").as_deref(), Some("0,1,2,3"));
+        assert_eq!(get(6, "R499_MAX_GOP_SPAN").as_deref(), Some("8"));
+        assert_eq!(get(6, "R159_ANCHOR_SPLIT").as_deref(), Some("8,4,220,100,50,0,full"));
+        assert_eq!(get(6, "R108_SKIP_B").as_deref(), Some("0"));
+        assert_eq!(get(6, "R127_B_CONTRAST").as_deref(), Some("off"));
+        assert_eq!(get(6, "R128_B_TILE_AQ").as_deref(), Some("off"));
         assert_eq!(get(6, "R128_B_CU_RATE").as_deref(), Some("6,3"));
         assert_eq!(get(6, "R108_AC").as_deref(), Some("65"));
         assert_eq!(get(7, "R109_BSEARCH").as_deref(), Some("24"));
+        assert_eq!(get(7, "R496_ROLE_RD_WEIGHT").as_deref(), Some("5,4,6,8"));
         assert_eq!(get(7, "R128_B_CU_RATE").as_deref(), Some("3,3"));
         assert_eq!(get(7, "R108_AC").as_deref(), Some("65"));
         assert_eq!(get(7, "R490_MIN_CU16_ROLES"), None);
