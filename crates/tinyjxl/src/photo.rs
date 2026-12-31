@@ -811,15 +811,119 @@ pub(super) fn config(out: &mut BitWriter, map: &[usize], histograms: &[Histogram
                 }
                 w
             };
+            let encode_map_ans = |use_mtf: bool, vals: &[usize], uint: Uint| {
+                let mut w = BitWriter::default();
+                w.put(u16::from(use_mtf), 1);
+                w.put(0, 1); // No LZ77.
+                w.put(0, 1); // ANS coding for map entries.
+                w.put(3, 2); // 256-symbol ANS alphabet (log = 8).
+                uint.header(&mut w);
+                let mut counts = [0u32; 256];
+                for &v in vals {
+                    counts[uint.token(v).0] += 1;
+                }
+                let model = ans::Model::new(&counts);
+                model.header(&mut w);
+                let mut coder = ans::Encoder::new();
+                for &v in vals.iter().rev() {
+                    let (symbol, extra, width) = uint.token(v);
+                    coder.push(&model, symbol, extra, width);
+                }
+                coder.finish(&mut w);
+                w
+            };
+            let encode_map_rle_ans = |use_mtf: bool, vals: &[usize], uint: Uint| -> Option<BitWriter> {
+                if vals.len() <= 2 {
+                    return None;
+                }
+                // Parse runs of length >= 4 (repeat of previous entry, distance = 1) into LZ77 copy tokens.
+                let mut seq: Vec<(bool, usize)> = Vec::with_capacity(vals.len());
+                let mut i = 0usize;
+                while i < vals.len() {
+                    let v = vals[i];
+                    if i > 0 && v == vals[i - 1] {
+                        let mut run = 1usize;
+                        while i + run < vals.len() && vals[i + run] == v && run < 4096 {
+                            run += 1;
+                        }
+                        if run >= 3 {
+                            seq.push((true, run - 3));
+                            i += run;
+                            continue;
+                        }
+                    }
+                    seq.push((false, v));
+                    i += 1;
+                }
+                if !seq.iter().any(|&(is_copy, _)| is_copy) {
+                    return None;
+                }
+                let len_uint = Uint(0, 0, 0);
+                let mut lit_counts = [0u32; 256];
+                for &(is_copy, v) in &seq {
+                    if is_copy {
+                        let sym = COPY + len_uint.token(v).0;
+                        if sym >= 256 {
+                            return None;
+                        }
+                        lit_counts[sym] += 1;
+                    } else {
+                        let sym = uint.token(v).0;
+                        if sym >= COPY {
+                            return None;
+                        }
+                        lit_counts[sym] += 1;
+                    }
+                }
+                let lit_model = ans::Model::new(&lit_counts);
+                let dist_model = ans::Model::new(&[1]); // Always code 0 -> distance 1.
+                let mut w = BitWriter::default();
+                w.put(u16::from(use_mtf), 1);
+                w.put(1, 1); // LZ77 enabled for context map.
+                w.put(0, 2); // threshold = 224 (COPY).
+                w.put(0, 2); // min_length = 3.
+                len_uint.header(&mut w);
+                // Context map for 2 contexts (0 = lit/copy -> hist 0, 1 = dist -> hist 1).
+                w.put(1, 1); // Simple map.
+                w.put(1, 2); // 1 bit per entry.
+                w.put(0, 1);
+                w.put(1, 1);
+                w.put(0, 1); // ANS coding.
+                w.put(3, 2); // log = 8 (256-symbol alphabet).
+                uint.header(&mut w);
+                len_uint.header(&mut w); // Distance uint.
+                lit_model.header(&mut w);
+                dist_model.header(&mut w);
+                let mut coder = ans::Encoder::new();
+                for &(is_copy, v) in seq.iter().rev() {
+                    if is_copy {
+                        // Reverse order: decoder reads copy length token first, then distance.
+                        coder.push(&dist_model, 0, 0, 0);
+                        let (lsym, lextra, lwidth) = len_uint.token(v);
+                        coder.push(&lit_model, COPY + lsym, lextra, lwidth);
+                    } else {
+                        let (sym, extra, width) = uint.token(v);
+                        coder.push(&lit_model, sym, extra, width);
+                    }
+                }
+                coder.finish(&mut w);
+                Some(w)
+            };
             let direct_exp = 5.max(num.next_power_of_two().ilog2()) as u8;
             let raw = encode_map(false, &entries, Uint(direct_exp, 0, 0));
             let mtf_direct = encode_map(true, &mtf_entries, Uint(direct_exp, 0, 0));
             let mtf_hybrid = encode_map(true, &mtf_entries, Uint(4, 1, 0));
+            let mtf_ans = encode_map_ans(true, &mtf_entries, Uint(4, 1, 0));
             let bit_len = |w: &BitWriter| w.output.len() * 8 + usize::from(w.bits);
-            let best = [raw, mtf_direct, mtf_hybrid]
+            let mut best = [raw, mtf_direct, mtf_hybrid, mtf_ans]
                 .into_iter()
                 .min_by_key(bit_len)
                 .unwrap();
+            if let Some(rle_ans) = encode_map_rle_ans(true, &mtf_entries, Uint(4, 1, 0)) {
+                if bit_len(&rle_ans) < bit_len(&best) {
+                    best = rle_ans;
+                }
+            }
             for byte in best.output {
                 out.put(u16::from(byte), 8);
             }
