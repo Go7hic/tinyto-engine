@@ -13,12 +13,17 @@ impl QuantizedTile {
     pub(in crate::encode) fn for_readback(
         width: usize,
         height: usize,
+        vis_width: usize,
+        vis_height: usize,
         index: u8,
         format: ColorFormat,
         chroma: ChromaQuantizers,
         matrix: [PhotoMatrixLevel; 2],
     ) -> Self {
         let mut tile = Self::new(width, height, index, format, Search::Baseline);
+        let _ = (vis_width, vis_height);
+        tile.mi_width = width;
+        tile.mi_height = height;
         tile.chroma_quantizers = chroma;
         tile.matrix = matrix;
         tile.set_qindex_force(index);
@@ -64,14 +69,17 @@ impl QuantizedTile {
             } else {
                 (coding.chroma, coding.chroma_angle_delta)
             };
-            let coefficients = if coding.skip {
-                Plane {
-                    coefficients: [0; COUNT],
-                    end: 0,
-                    cost: 0,
-                }
+            let (coefficients, tx_type) = if coding.skip {
+                (
+                    Plane {
+                        coefficients: [0; COUNT],
+                        end: 0,
+                        cost: 0,
+                    },
+                    1u8,
+                )
             } else {
-                let (coefficients, neighbor) = match SIDE {
+                let (coefficients, neighbor, tx_type) = match SIDE {
                     8 => self.tx8.read::<SIDE, COUNT>(
                         reader,
                         plane,
@@ -96,24 +104,31 @@ impl QuantizedTile {
                     _ => unreachable!(),
                 }?;
                 state[plane] = neighbor;
-                coefficients
+                (coefficients, tx_type)
             };
             let refs = self.references_at::<SIDE>(plane, x, y, true);
-            let slope = if delta == 0 {
+            let angle_info = if delta == 0 {
                 None
             } else {
-                Some(angles::slope(mode, delta).ok_or(DecodeError::Unsupported)?)
+                Some(angles::angle_params(mode, delta).ok_or(DecodeError::Unsupported)?)
             };
             let sample_max = self.sample_max;
-            self.reconstruct_at::<SIDE, COUNT, true>(plane, [x, y], &coefficients, mode, |i| {
-                if plane != 0 && alphas != [0; 2] {
-                    cfl::predict(refs.dc, luma_ac[i], alphas[plane - 1], sample_max)
-                } else if let Some([dx, dy]) = slope {
-                    refs.diagonal(i, dx, dy)
-                } else {
-                    refs.predict(mode, i)
-                }
-            });
+            self.reconstruct_at::<SIDE, COUNT, true>(
+                plane,
+                [x, y],
+                &coefficients,
+                mode,
+                tx_type,
+                |i| {
+                    if plane != 0 && alphas != [0; 2] {
+                        cfl::predict(refs.dc, luma_ac[i], alphas[plane - 1], sample_max)
+                    } else if let Some((angle, slope)) = angle_info {
+                        refs.predict_angle(i, angle, slope)
+                    } else {
+                        refs.predict(mode, i)
+                    }
+                },
+            );
             if plane == 0 && alphas != [0; 2] {
                 luma_ac = self.luma_ac_at::<SIDE, COUNT>([x, y]);
             }
@@ -146,7 +161,7 @@ impl<const EOB: usize, const EXTRA: usize> TransformCdfs<EOB, EXTRA> {
         context: CoefficientContext,
         dc_sign: &mut [[[u16; 3]; 3]; 2],
         intra_transform: Option<&mut [u16; 6]>,
-    ) -> Result<(Plane<COUNT>, Neighbor), DecodeError> {
+    ) -> Result<(Plane<COUNT>, Neighbor, u8), DecodeError> {
         let ptype = usize::from(plane != 0);
         let skip_context = if ptype == 0 {
             0
@@ -161,11 +176,22 @@ impl<const EOB: usize, const EXTRA: usize> TransformCdfs<EOB, EXTRA> {
                     cost: 0,
                 },
                 Neighbor::default(),
+                1,
             ));
         }
-        if plane == 0 && intra_transform.is_some_and(|cdf| reader.symbol(cdf) != 1) {
-            return Err(DecodeError::Unsupported);
-        }
+        let tx_type = if plane == 0 {
+            if let Some(cdf) = intra_transform {
+                let sym = reader.symbol(cdf) as u8;
+                if !(1..=4).contains(&sym) {
+                    return Err(DecodeError::Unsupported);
+                }
+                sym
+            } else {
+                1
+            }
+        } else {
+            1
+        };
         let (coefficients, end, neighbor) = self
             .coefficients
             .read(
@@ -182,6 +208,7 @@ impl<const EOB: usize, const EXTRA: usize> TransformCdfs<EOB, EXTRA> {
                 cost: 0,
             },
             neighbor,
+            tx_type,
         ))
     }
 }

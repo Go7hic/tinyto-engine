@@ -2,6 +2,46 @@
 
 use crate::encode::{EncodedBlock, MIN_BLOCK};
 
+pub(super) fn apply_plane_dir(
+    pixels: &mut [[u16; 3]],
+    [width, height]: [usize; 2],
+    stride: usize,
+    depth: u8,
+    blocks: &[EncodedBlock],
+    plane: usize,
+    vertical: bool,
+    level: u8,
+    sharpness: u8,
+) {
+    if level == 0 {
+        return;
+    }
+    let block_stride = stride / MIN_BLOCK;
+    let block = |x, y| &blocks[(y / MIN_BLOCK) * block_stride + x / MIN_BLOCK];
+    let strength = Strength::new(level, sharpness, depth);
+    if vertical {
+        for y in 0..height.next_multiple_of(4) {
+            for x in (MIN_BLOCK..width).step_by(MIN_BLOCK) {
+                let right = block(x, y).width;
+                if x % right == 0 {
+                    let span = right.min(block(x - 1, y).width);
+                    strength.edge(pixels, y * stride + x, 1, plane, span);
+                }
+            }
+        }
+    } else {
+        for y in (MIN_BLOCK..height).step_by(MIN_BLOCK) {
+            for x in 0..width.next_multiple_of(4) {
+                let bottom = block(x, y).height;
+                if y % bottom == 0 {
+                    let span = bottom.min(block(x, y - 1).height);
+                    strength.edge(pixels, y * stride + x, stride, plane, span);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn apply(
     pixels: &mut [[u16; 3]],
     [width, height]: [usize; 2],
@@ -11,8 +51,6 @@ pub(super) fn apply(
     levels: [u8; 4],
     sharpness: u8,
 ) {
-    let block_stride = stride / MIN_BLOCK;
-    let block = |x, y| &blocks[(y / MIN_BLOCK) * block_stride + x / MIN_BLOCK];
     for plane in 0..3 {
         for vertical in [true, false] {
             let level = if plane == 0 {
@@ -20,31 +58,17 @@ pub(super) fn apply(
             } else {
                 levels[plane + 1]
             };
-            if level == 0 {
-                continue;
-            }
-            let strength = Strength::new(level, sharpness, depth);
-            if vertical {
-                for y in 0..height.next_multiple_of(4) {
-                    for x in (MIN_BLOCK..width).step_by(MIN_BLOCK) {
-                        let right = block(x, y).width;
-                        if x % right == 0 {
-                            let span = right.min(block(x - 1, y).width);
-                            strength.edge(pixels, y * stride + x, 1, plane, span);
-                        }
-                    }
-                }
-            } else {
-                for y in (MIN_BLOCK..height).step_by(MIN_BLOCK) {
-                    for x in 0..width.next_multiple_of(4) {
-                        let bottom = block(x, y).height;
-                        if y % bottom == 0 {
-                            let span = bottom.min(block(x, y - 1).height);
-                            strength.edge(pixels, y * stride + x, stride, plane, span);
-                        }
-                    }
-                }
-            }
+            apply_plane_dir(
+                pixels,
+                [width, height],
+                stride,
+                depth,
+                blocks,
+                plane,
+                vertical,
+                level,
+                sharpness,
+            );
         }
     }
 }

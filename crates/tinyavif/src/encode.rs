@@ -10,6 +10,7 @@ mod probability;
 mod qmatrix;
 mod quant;
 mod range;
+mod rdoq;
 pub(super) mod read_lossless;
 pub(super) mod read_lossy;
 mod read_partition;
@@ -655,7 +656,7 @@ pub fn encode_still_lossy_photo(
 }
 
 /// Quantization options for the AV1 photo encoder.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhotoOptions {
     /// Q-index change per doubling of local texture activity. Zero disables it.
     pub adaptive_quantization: u8,
@@ -663,6 +664,16 @@ pub struct PhotoOptions {
     pub coefficient_pruning: u8,
     /// Favor smaller prediction blocks in textured areas.
     pub fine_partitions: bool,
+}
+
+impl Default for PhotoOptions {
+    fn default() -> Self {
+        Self {
+            adaptive_quantization: 0,
+            coefficient_pruning: 50,
+            fine_partitions: false,
+        }
+    }
 }
 
 /// Encode opaque sRGB with the photo predictors and the requested quantization options.
@@ -695,12 +706,22 @@ pub enum PhotoColor {
 }
 
 /// Options for the photo encoder's color precision and block search.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhotoCoding {
     pub quantization: PhotoOptions,
     pub color: PhotoColor,
     /// Compare the rate and distortion of a 16×16 block and four 8×8 blocks.
     pub partition_search: bool,
+}
+
+impl Default for PhotoCoding {
+    fn default() -> Self {
+        Self {
+            quantization: PhotoOptions::default(),
+            color: PhotoColor::Bt601Ten,
+            partition_search: true,
+        }
+    }
 }
 
 /// Encode opaque 8-bit sRGB input using the selected AV1 photo coding tools.
@@ -792,7 +813,7 @@ pub fn encode_still_lossy_photo_with_directional_search(
 }
 
 /// Explicit search and quantization options for an opaque AV1 photo.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhotoSearchOptions {
     pub coding: PhotoCoding,
     pub refinement: Option<PhotoRefinement>,
@@ -801,13 +822,39 @@ pub struct PhotoSearchOptions {
     pub matrices: [PhotoMatrixLevel; 2],
 }
 
+impl Default for PhotoSearchOptions {
+    fn default() -> Self {
+        Self {
+            coding: PhotoCoding::default(),
+            refinement: Some(PhotoRefinement {
+                strength: 10,
+                q_step: NonZeroU8::new(8).unwrap(),
+                activity: SegmentActivity::Variance,
+                chroma_u_deblock_percent: 100,
+                cdef: true,
+            }),
+            diagonal_rate_cost: NonZeroU8::new(5),
+            matrices: [PhotoMatrixLevel::Flat; 2],
+        }
+    }
+}
+
 /// Optional partition and chroma prediction controls for photo encoding.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhotoBlockOptions {
     /// Limit square coding blocks to 16×16 pixels.
     pub limit_to_16x16: bool,
     /// Consider vertical, horizontal and Paeth chroma prediction on complete 8×8 and 16×16 blocks.
     pub directional_chroma: bool,
+}
+
+impl Default for PhotoBlockOptions {
+    fn default() -> Self {
+        Self {
+            limit_to_16x16: false,
+            directional_chroma: true,
+        }
+    }
 }
 
 /// Encode a photo using the supplied prediction and quantization options.
@@ -829,12 +876,21 @@ pub fn encode_still_lossy_photo_with_search(
 }
 
 /// Additional controls for reducing the residual and partition costs of an AV1 photo.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhotoResidualOptions {
     /// Luma and shared chroma weights for lowering AC levels, in 1/64 units of the usual rate weight.
     pub coefficient_level_strength: [u8; 2],
     /// Allow full 32×32 solid-color blocks with the finer partition limit enabled.
     pub large_solid_blocks: bool,
+}
+
+impl Default for PhotoResidualOptions {
+    fn default() -> Self {
+        Self {
+            coefficient_level_strength: [64, 64],
+            large_solid_blocks: false,
+        }
+    }
 }
 
 /// Encode a photo with additional partition and chroma prediction controls.
@@ -907,12 +963,21 @@ pub fn encode_still_lossy_photo_with_smooth_partitions(
 }
 
 /// Controls smooth-region partitioning and optional luma angle refinement.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhotoPredictionOptions {
     /// Maximum per-channel RGB span for large blocks when large solid blocks are enabled.
     pub max_color_span: u8,
     /// Extra rate units charged for a nonzero luma angle delta. None disables the search.
     pub luma_angle_rate: Option<NonZeroU8>,
+}
+
+impl Default for PhotoPredictionOptions {
+    fn default() -> Self {
+        Self {
+            max_color_span: 0,
+            luma_angle_rate: NonZeroU8::new(4),
+        }
+    }
 }
 
 /// Encode a photo with an optional search over nonzero luma angle deltas.
@@ -940,7 +1005,7 @@ pub fn encode_still_lossy_photo_with_prediction_search(
 }
 
 /// Optional chroma prediction and quantization controls for photo encoding.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhotoChromaSearchOptions {
     /// Luma angle and smooth partition controls.
     pub prediction: PhotoPredictionOptions,
@@ -952,6 +1017,16 @@ pub struct PhotoChromaSearchOptions {
     ///
     /// Offsets are clamped to AV1's signed 7-bit range.
     pub dc_deltas: [i8; 2],
+}
+
+impl Default for PhotoChromaSearchOptions {
+    fn default() -> Self {
+        Self {
+            prediction: PhotoPredictionOptions::default(),
+            spatial_rate: NonZeroU8::new(5),
+            dc_deltas: [0; 2],
+        }
+    }
 }
 
 /// Encode a photo with shortlisted chroma predictors and plane-specific DC quantization.
@@ -979,7 +1054,7 @@ pub fn encode_still_lossy_photo_with_chroma_search(
 }
 
 /// Optional angle refinement for chroma spatial prediction.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhotoAngleSearchOptions {
     /// Chroma quantization and spatial search controls.
     pub chroma: PhotoChromaSearchOptions,
@@ -987,6 +1062,15 @@ pub struct PhotoAngleSearchOptions {
     ///
     /// When enabled, the chroma spatial shortlist also evaluates nearby angles.
     pub chroma_angle_rate: Option<NonZeroU8>,
+}
+
+impl Default for PhotoAngleSearchOptions {
+    fn default() -> Self {
+        Self {
+            chroma: PhotoChromaSearchOptions::default(),
+            chroma_angle_rate: NonZeroU8::new(4),
+        }
+    }
 }
 
 /// Encode a photo with optional directional angle refinement for both chroma planes.
@@ -1014,7 +1098,7 @@ pub fn encode_still_lossy_photo_with_angle_search(
 }
 
 /// Optional AC quantizer control for each chroma plane.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhotoPlaneQuantizerOptions {
     /// Existing photo prediction and chroma DC controls.
     pub angles: PhotoAngleSearchOptions,
@@ -1022,6 +1106,15 @@ pub struct PhotoPlaneQuantizerOptions {
     ///
     /// Offsets are clamped to AV1's signed 7-bit range.
     pub chroma_ac_deltas: Option<[i8; 2]>,
+}
+
+impl Default for PhotoPlaneQuantizerOptions {
+    fn default() -> Self {
+        Self {
+            angles: PhotoAngleSearchOptions::default(),
+            chroma_ac_deltas: Some([0, 0]),
+        }
+    }
 }
 
 /// Encode a photo with independently selected U and V AC quantizer offsets.
@@ -1190,7 +1283,14 @@ impl Search {
     fn chroma(self) -> PhotoChromaSearchOptions {
         match self {
             Self::Photo { chroma, .. } => chroma,
-            _ => PhotoChromaSearchOptions::default(),
+            _ => PhotoChromaSearchOptions {
+                prediction: PhotoPredictionOptions {
+                    max_color_span: 0,
+                    luma_angle_rate: None,
+                },
+                spatial_rate: None,
+                dc_deltas: [0; 2],
+            },
         }
     }
 
@@ -1454,12 +1554,31 @@ fn encode_av1_sample(
         && search
             .photo()
             .is_some_and(|options| options.coding.quantization.adaptive_quantization != 0);
-    let filters = LoopFilters::new(qindex, refinement);
-    let mut frame = frame_header(grid, qindex, adaptive, refinement, filters, search, mono);
-    if grid.num_tiles() == 1 {
-        let tile = Tile::new(picture, qindex, search, format).encode();
+    let mut filters = LoopFilters::new(qindex, refinement);
+    let frame = if grid.num_tiles() == 1 {
+        let optimize_filters = qindex != 0 && matches!(search, Search::Photo { .. });
+        let tile = if optimize_filters {
+            let mut deferred = Tile::new(picture, qindex, search, format).analyze_wavefront();
+            let depth = if format.ten_bit() { 10 } else { 8 };
+            filters = read_lossy::filters::optimize_loop_filters(
+                &deferred.source,
+                &mut deferred.recon,
+                &deferred.blocks,
+                [picture.width, picture.height],
+                [deferred.coded_width, deferred.coded_height],
+                depth,
+                qindex,
+                filters,
+            );
+            deferred.finish(filters.restoration.as_ref())
+        } else {
+            Tile::new(picture, qindex, search, format).encode()
+        };
+        let mut frame = frame_header(grid, qindex, adaptive, refinement, &filters, search, mono);
         frame.extend_from_slice(&tile);
+        frame
     } else {
+        let mut frame = frame_header(grid, qindex, adaptive, refinement, &filters, search, mono);
         frame.push(0); // tile_start_and_end_present_flag = 0 + 7 alignment zero bits
         let total = grid.num_tiles();
         let mut tile_specs = Vec::with_capacity(total);
@@ -1499,7 +1618,8 @@ fn encode_av1_sample(
             }
             frame.extend_from_slice(tile);
         }
-    }
+        frame
+    };
     let mut sample = Vec::with_capacity(frame.len() + 24);
     let sequence = sequence_header(
         picture.width as u32,
@@ -1507,6 +1627,7 @@ fn encode_av1_sample(
         format,
         primaries,
         filters.cdef,
+        filters.restoration.is_some(),
         !mono && search.chroma_quantizers(qindex).separate_uv(),
     );
     obu(&mut sample, 1, &sequence);
@@ -1557,6 +1678,7 @@ fn sequence_header(
     format: ColorFormat,
     primaries: ColorPrimaries,
     cdef: bool,
+    restoration: bool,
     separate_uv: bool,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
@@ -1580,7 +1702,7 @@ fn sequence_header(
     bits.write(height - 1, height_bits);
     bits.write(0, 4); // 64×64 superblocks; no intra filters or superresolution.
     bits.write(u32::from(cdef), 1);
-    bits.write(0, 1); // No loop restoration.
+    bits.write(u32::from(restoration), 1);
     bits.write(u32::from(format.ten_bit()), 1);
     if mono {
         bits.write(1, 1); // mono_chrome = 1
@@ -1601,24 +1723,41 @@ fn sequence_header(
     bits.bytes
 }
 
-#[derive(Clone, Copy)]
-struct LoopFilters {
-    y: u32,
-    u: u32,
-    v: u32,
-    cdef: bool,
+#[derive(Clone)]
+pub(in crate::encode) struct LoopFilters {
+    pub(in crate::encode) y_v: u32,
+    pub(in crate::encode) y_h: u32,
+    pub(in crate::encode) u: u32,
+    pub(in crate::encode) v: u32,
+    pub(in crate::encode) sharpness: u32,
+    pub(in crate::encode) cdef: bool,
+    pub(in crate::encode) cdef_damping: u32,
+    pub(in crate::encode) cdef_y_pri: u32,
+    pub(in crate::encode) cdef_y_sec: u32,
+    pub(in crate::encode) cdef_uv_pri: u32,
+    pub(in crate::encode) cdef_uv_sec: u32,
+    pub(in crate::encode) restoration: Option<read_lossy::filters::RestorationPlan>,
 }
 
 impl LoopFilters {
     fn new(qindex: u8, refinement: Option<PhotoRefinement>) -> Self {
-        let level = (u32::from(qindex) / 4).min(50);
+        let q = u32::from(qindex);
+        let level = (q / 4).min(50);
         let u_percent =
             refinement.map_or(100, |options| u32::from(options.chroma_u_deblock_percent));
         Self {
-            y: level,
+            y_v: level,
+            y_h: level,
             u: (level / 2 * u_percent / 100).min(63),
             v: level / 2,
+            sharpness: 0,
             cdef: qindex != 0 && refinement.is_none_or(|options| options.cdef),
+            cdef_damping: q / 64,
+            cdef_y_pri: q / 21,
+            cdef_y_sec: u32::from(q >= 64),
+            cdef_uv_pri: q / 32,
+            cdef_uv_sec: u32::from(q >= 96),
+            restoration: None,
         }
     }
 }
@@ -1628,7 +1767,7 @@ fn frame_header(
     qindex: u8,
     adaptive: bool,
     refinement: Option<PhotoRefinement>,
-    filters: LoopFilters,
+    filters: &LoopFilters,
     search: Search,
     mono: bool,
 ) -> Vec<u8> {
@@ -1691,22 +1830,34 @@ fn frame_header(
             bits.write(aq::SHIFT, 2);
             bits.write(0, 1); // No loop-filter deltas.
         }
-        let q = u32::from(qindex);
-        bits.write(filters.y, 6);
-        bits.write(filters.y, 6);
-        if !mono && filters.y != 0 {
+        bits.write(filters.y_v, 6);
+        bits.write(filters.y_h, 6);
+        if !mono && (filters.y_v | filters.y_h) != 0 {
             bits.write(filters.u, 6);
             bits.write(filters.v, 6);
         }
-        bits.write(0, 4); // Sharpness and delta flag.
+        bits.write(filters.sharpness, 3);
+        bits.write(0, 1); // Loop-filter delta flag.
         if filters.cdef {
-            bits.write(q / 64, 2); // CDEF damping minus three.
+            bits.write(filters.cdef_damping, 2); // CDEF damping minus three.
             bits.write(0, 2); // One strength shared by all superblocks.
-            bits.write(q / 21, 4); // Primary and secondary luma strength.
-            bits.write(u32::from(q >= 64), 2);
+            bits.write(filters.cdef_y_pri, 4); // Primary and secondary luma strength.
+            bits.write(filters.cdef_y_sec, 2);
             if !mono {
-                bits.write(q / 32, 4); // Primary and secondary chroma strength.
-                bits.write(u32::from(q >= 96), 2);
+                bits.write(filters.cdef_uv_pri, 4); // Primary and secondary chroma strength.
+                bits.write(filters.cdef_uv_sec, 2);
+            }
+        }
+        if let Some(lr) = &filters.restoration {
+            let planes = if mono { 1 } else { 3 };
+            for p in 0..planes {
+                bits.write(if lr.enabled[p] { 2 } else { 0 }, 2);
+            }
+            if lr.any_enabled() {
+                bits.write(u32::from(lr.unit_size > 64), 1);
+                if lr.unit_size > 64 {
+                    bits.write(u32::from(lr.unit_size > 128), 1);
+                }
             }
         }
         bits.write(0, 1); // Largest available transform.
@@ -2060,50 +2211,48 @@ impl SourcePlanes {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Mode {
     #[default]
-    Dc,
-    Vertical,
-    Horizontal,
-    Smooth,
-    D135,
-    D113,
-    D157,
-    Paeth,
-    SmoothVertical,
-    SmoothHorizontal,
+    Dc = 0,
+    Vertical = 1,
+    Horizontal = 2,
+    D45 = 3,
+    D135 = 4,
+    D113 = 5,
+    D157 = 6,
+    D203 = 7,
+    D67 = 8,
+    Smooth = 9,
+    SmoothVertical = 10,
+    SmoothHorizontal = 11,
+    Paeth = 12,
 }
 
 impl Mode {
     fn symbol(self) -> usize {
-        match self {
-            Self::Smooth => 9,
-            Self::SmoothVertical => 10,
-            Self::SmoothHorizontal => 11,
-            Self::Paeth => 12,
-            _ => self as usize,
-        }
+        self as usize
     }
 
     fn angle_context(self) -> Option<usize> {
         match self {
             Self::Vertical => Some(0),
             Self::Horizontal => Some(1),
-            Self::D135 => Some(2),
-            Self::D113 => Some(3),
-            Self::D157 => Some(4),
+            Self::D45 => Some(2),
+            Self::D135 => Some(3),
+            Self::D113 => Some(4),
+            Self::D157 => Some(5),
+            Self::D203 => Some(6),
+            Self::D67 => Some(7),
             _ => None,
         }
     }
 
     fn luma_context(self) -> usize {
+        // AV1 §9.3 Intra_Mode_Context[13].
         match self {
-            Self::Dc
-            | Self::Smooth
-            | Self::Paeth
-            | Self::SmoothVertical
-            | Self::SmoothHorizontal => 0,
-            Self::Vertical => 1,
-            Self::Horizontal => 2,
-            Self::D135 | Self::D113 | Self::D157 => 3,
+            Self::Dc | Self::Smooth | Self::Paeth => 0,
+            Self::Vertical | Self::SmoothVertical => 1,
+            Self::Horizontal | Self::SmoothHorizontal => 2,
+            Self::D45 | Self::D67 => 3,
+            Self::D135 | Self::D113 | Self::D157 | Self::D203 => 4,
         }
     }
 }
@@ -2406,10 +2555,10 @@ struct Tile<'a> {
     partition_8: [[u16; 5]; 4],
     partitions: [[[u16; 11]; 4]; 3],
     skip: [[u16; 3]; 3],
-    luma: [[[u16; 14]; 4]; 4],
+    luma: [[[u16; 14]; 5]; 5],
     chroma: [[u16; 14]; 3],
-    chroma_with_cfl: [[u16; 15]; 7],
-    angle: [[u16; 8]; 5],
+    chroma_with_cfl: [[u16; 15]; 13],
+    angle: [[u16; 8]; 8],
 }
 
 impl<'a> Tile<'a> {
@@ -2503,17 +2652,20 @@ impl<'a> Tile<'a> {
             let search = self.search;
             let rd_partition = self.rd_partition;
 
-            for diag in 0..(sb_cols + sb_rows - 1) {
-                let sx_min = diag.saturating_sub(sb_rows - 1);
-                let sx_max = diag.min(sb_cols - 1);
-                let run_sb = |sx: usize| {
-                    let sy = diag - sx;
+            let max_wave = 2 * (sb_rows - 1) + (sb_cols - 1);
+            for wave in 0..=max_wave {
+                let sy_min = wave.saturating_sub(sb_cols - 1).div_ceil(2);
+                let sy_max = (wave / 2).min(sb_rows - 1);
+                let run_sb = |sy: usize| {
+                    let sx = wave - 2 * sy;
                     let idx = sy * sb_cols + sx;
                     let sb_q = self
                         .superblock_q
                         .as_ref()
                         .map_or(base_q, |aq| aq.target(idx));
                     let top = (sy > 0).then(|| &bottom_rows[(sy - 1) * sb_cols + sx]);
+                    let top_right = (sy > 0 && sx + 1 < sb_cols)
+                        .then(|| &bottom_rows[(sy - 1) * sb_cols + (sx + 1)]);
                     let left = (sx > 0).then(|| &right_cols[sy * sb_cols + (sx - 1)]);
                     let corner = (sx > 0 && sy > 0)
                         .then(|| bottom_rows[(sy - 1) * sb_cols + (sx - 1)][63]);
@@ -2521,12 +2673,15 @@ impl<'a> Tile<'a> {
                         Arc::clone(&source),
                         coded_width,
                         coded_height,
+                        picture.width,
+                        picture.height,
                         sb_q,
                         format,
                         search,
                         sx * SUPERBLOCK,
                         sy * SUPERBLOCK,
                         top,
+                        top_right,
                         left,
                         corner,
                     );
@@ -2547,13 +2702,13 @@ impl<'a> Tile<'a> {
                 };
 
                 #[cfg(not(target_arch = "wasm32"))]
-                let wave_results: Vec<_> = if sx_max > sx_min {
-                    (sx_min..=sx_max).into_par_iter().map(run_sb).collect()
+                let wave_results: Vec<_> = if sy_max > sy_min {
+                    (sy_min..=sy_max).into_par_iter().map(run_sb).collect()
                 } else {
-                    (sx_min..=sx_max).map(run_sb).collect()
+                    (sy_min..=sy_max).map(run_sb).collect()
                 };
                 #[cfg(target_arch = "wasm32")]
-                let wave_results: Vec<_> = (sx_min..=sx_max).map(run_sb).collect();
+                let wave_results: Vec<_> = (sy_min..=sy_max).map(run_sb).collect();
 
                 for (idx, bottom, right, ops) in wave_results {
                     bottom_rows[idx] = bottom;
@@ -2581,6 +2736,149 @@ impl<'a> Tile<'a> {
             }
         }
         self.writer.finish()
+    }
+
+    fn analyze_wavefront(self) -> DeferredTile<'a> {
+        let source = self
+            .source
+            .clone()
+            .expect("analyze_wavefront requires lossy photo source");
+        let sb_cols = self.picture.width.div_ceil(SUPERBLOCK);
+        let sb_rows = self.picture.height.div_ceil(SUPERBLOCK);
+        let total_sb = sb_cols * sb_rows;
+        let mut bottom_rows = vec![[[0i16; 3]; 64]; total_sb];
+        let mut right_cols = vec![[[0i16; 3]; 64]; total_sb];
+        let mut all_ops: Vec<Option<Vec<PartitionOp>>> = (0..total_sb).map(|_| None).collect();
+        let mut full_recon = vec![[0u16; 3]; self.coded_width * self.coded_height];
+        let block_stride = self.coded_width / MIN_BLOCK;
+        let mut blocks = vec![EncodedBlock::default(); block_stride * (self.coded_height / MIN_BLOCK)];
+
+        let picture = self.picture;
+        let coded_width = self.coded_width;
+        let coded_height = self.coded_height;
+        let base_q = self.qindex;
+        let format = self.format;
+        let search = self.search;
+        let rd_partition = self.rd_partition;
+
+        let max_wave = 2 * (sb_rows - 1) + (sb_cols - 1);
+        for wave in 0..=max_wave {
+            let sy_min = wave.saturating_sub(sb_cols - 1).div_ceil(2);
+            let sy_max = (wave / 2).min(sb_rows - 1);
+            let run_sb = |sy: usize| {
+                let sx = wave - 2 * sy;
+                let idx = sy * sb_cols + sx;
+                let sb_q = self
+                    .superblock_q
+                    .as_ref()
+                    .map_or(base_q, |aq| aq.target(idx));
+                let top = (sy > 0).then(|| &bottom_rows[(sy - 1) * sb_cols + sx]);
+                let top_right = (sy > 0 && sx + 1 < sb_cols)
+                    .then(|| &bottom_rows[(sy - 1) * sb_cols + (sx + 1)]);
+                let left = (sx > 0).then(|| &right_cols[sy * sb_cols + (sx - 1)]);
+                let corner = (sx > 0 && sy > 0)
+                    .then(|| bottom_rows[(sy - 1) * sb_cols + (sx - 1)][63]);
+                let mut worker = QuantizedTile::new_for_superblock(
+                    Arc::clone(&source),
+                    coded_width,
+                    coded_height,
+                    picture.width,
+                    picture.height,
+                    sb_q,
+                    format,
+                    search,
+                    sx * SUPERBLOCK,
+                    sy * SUPERBLOCK,
+                    top,
+                    top_right,
+                    left,
+                    corner,
+                );
+                let mut ops = Vec::with_capacity(64);
+                worker.analyze_partition(
+                    picture,
+                    sx * SUPERBLOCK,
+                    sy * SUPERBLOCK,
+                    SUPERBLOCK,
+                    coded_width,
+                    coded_height,
+                    rd_partition,
+                    self.segments.as_ref(),
+                    &mut ops,
+                );
+                let (bottom, right) = worker.extract_borders();
+                let mut tile_buf = vec![[0u16; 3]; 64 * 64];
+                worker.extract_sb_pixels(
+                    &mut tile_buf,
+                    64,
+                    0,
+                    0,
+                    64.min(coded_width - sx * SUPERBLOCK),
+                    64.min(coded_height - sy * SUPERBLOCK),
+                );
+                (idx, sx * SUPERBLOCK, sy * SUPERBLOCK, bottom, right, ops, tile_buf)
+            };
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let wave_results: Vec<_> = if sy_max > sy_min {
+                (sy_min..=sy_max).into_par_iter().map(run_sb).collect()
+            } else {
+                (sy_min..=sy_max).map(run_sb).collect()
+            };
+            #[cfg(target_arch = "wasm32")]
+            let wave_results: Vec<_> = (sy_min..=sy_max).map(run_sb).collect();
+
+            for (idx, sb_x, sb_y, bottom, right, ops, tile_buf) in wave_results {
+                bottom_rows[idx] = bottom;
+                right_cols[idx] = right;
+                let rows = 64.min(coded_height - sb_y);
+                let cols = 64.min(coded_width - sb_x);
+                for r in 0..rows {
+                    let dst = (sb_y + r) * coded_width + sb_x;
+                    full_recon[dst..dst + cols]
+                        .copy_from_slice(&tile_buf[r * 64..r * 64 + cols]);
+                }
+                for op in &ops {
+                    if let PartitionOp::Block {
+                        x,
+                        y,
+                        side,
+                        segment,
+                        quantized,
+                    } = op
+                    {
+                        let coding = quantized.coding();
+                        let state = EncodedBlock {
+                            segment: *segment,
+                            width: *side,
+                            height: *side,
+                            luma: coding.luma,
+                            skip: coding.skip,
+                            ..EncodedBlock::default()
+                        };
+                        let span = side / MIN_BLOCK;
+                        for row in (*y..*y + *side).step_by(MIN_BLOCK) {
+                            let start = row / MIN_BLOCK * block_stride + *x / MIN_BLOCK;
+                            blocks[start..start + span].fill(state);
+                        }
+                    }
+                }
+                all_ops[idx] = Some(ops);
+            }
+        }
+
+        let ops: Vec<Vec<PartitionOp>> = all_ops.into_iter().map(|o| o.unwrap()).collect();
+        DeferredTile {
+            tile: self,
+            sb_cols,
+            sb_rows,
+            ops,
+            source,
+            recon: full_recon,
+            blocks,
+            coded_width,
+            coded_height,
+        }
     }
 
     fn write_superblock_ops(&mut self, ops: Vec<PartitionOp>) {
@@ -2864,6 +3162,39 @@ impl<'a> Tile<'a> {
                 }
             }
         }
+    }
+}
+
+struct DeferredTile<'a> {
+    tile: Tile<'a>,
+    sb_cols: usize,
+    sb_rows: usize,
+    ops: Vec<Vec<PartitionOp>>,
+    source: Arc<SourcePlanes>,
+    recon: Vec<[u16; 3]>,
+    blocks: Vec<EncodedBlock>,
+    coded_width: usize,
+    coded_height: usize,
+}
+
+impl<'a> DeferredTile<'a> {
+    fn finish(mut self, restoration: Option<&read_lossy::filters::RestorationPlan>) -> Vec<u8> {
+        let mut lr_coder = restoration
+            .map(|plan| read_lossy::filters::LrCoder::new(plan.clone(), self.tile.mono));
+        let mut iter = self.ops.into_iter();
+        for sy in 0..self.sb_rows {
+            for sx in 0..self.sb_cols {
+                if let Some(lr) = &mut lr_coder {
+                    lr.write_sb(&mut self.tile.writer, sx, sy);
+                }
+                if let Some(quantizers) = &mut self.tile.superblock_q {
+                    quantizers.advance();
+                }
+                let ops = iter.next().unwrap();
+                self.tile.write_superblock_ops(ops);
+            }
+        }
+        self.tile.writer.finish()
     }
 }
 

@@ -18,7 +18,7 @@ pub(super) const DC_STEP: [i32; 256] = [
     1058, 1098, 1139, 1184, 1232, 1282, 1336,
 ];
 
-pub(super) const AC_STEP: [i32; 256] = [
+pub(in crate::encode) const AC_STEP: [i32; 256] = [
     4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
     31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
     55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
@@ -34,7 +34,7 @@ pub(super) const AC_STEP: [i32; 256] = [
     1451, 1479, 1508, 1537, 1567, 1597, 1628, 1660, 1692, 1725, 1759, 1793, 1828,
 ];
 
-pub(super) static TX8: [TransformCdfs<8, 5>; 4] = [
+pub(in crate::encode) static TX8: [TransformCdfs<8, 5>; 4] = [
     TransformCdfs {
         skip: [
             [31548, 32768, 0],
@@ -636,7 +636,7 @@ pub(super) static TX8: [TransformCdfs<8, 5>; 4] = [
         },
     },
 ];
-pub(super) static TX16: [TransformCdfs<10, 7>; 4] = [
+pub(in crate::encode) static TX16: [TransformCdfs<10, 7>; 4] = [
     TransformCdfs {
         skip: [
             [29957, 32768, 0],
@@ -1262,7 +1262,7 @@ pub(super) static TX16: [TransformCdfs<10, 7>; 4] = [
         },
     },
 ];
-pub(super) static TX32: [TransformCdfs<12, 9>; 4] = [
+pub(in crate::encode) static TX32: [TransformCdfs<12, 9>; 4] = [
     TransformCdfs {
         skip: [
             [17920, 32768, 0],
@@ -1933,7 +1933,7 @@ pub(super) const DC_STEP_10: [i32; 256] = [
     5347,
 ];
 
-pub(super) const AC_STEP_10: [i32; 256] = [
+pub(in crate::encode) const AC_STEP_10: [i32; 256] = [
     4, 9, 11, 13, 16, 18, 21, 24, 27, 30, 33, 37, 40, 44, 48, 51, 55, 59, 63, 67, 71, 75, 79, 83,
     88, 92, 96, 100, 105, 109, 114, 118, 122, 127, 131, 136, 140, 145, 149, 154, 158, 163, 168,
     172, 177, 181, 186, 190, 195, 199, 204, 208, 213, 217, 222, 226, 231, 235, 240, 244, 249, 253,
