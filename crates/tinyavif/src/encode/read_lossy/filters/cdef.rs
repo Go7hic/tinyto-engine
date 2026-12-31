@@ -54,6 +54,183 @@ const WEIGHTS: [[i32; 15]; 8] = {
 };
 
 impl Cdef {
+    pub(super) fn precompute_dirs(
+        pixels: &[[u16; 3]],
+        [width, height]: [usize; 2],
+        depth: u8,
+        blocks: &[EncodedBlock],
+    ) -> Vec<Option<(usize, u32)>> {
+        let frame = Frame {
+            pixels,
+            width,
+            height,
+        };
+        let shift = depth - 8;
+        let bcols = width / 8;
+        let brows = height / 8;
+        let mut dirs = Vec::with_capacity(bcols * brows);
+        for by in 0..brows {
+            let y = by * 8;
+            for bx in 0..bcols {
+                let x = bx * 8;
+                if blocks[by * bcols + bx].skip {
+                    dirs.push(None);
+                } else {
+                    dirs.push(Some(frame.direction(x, y, shift)));
+                }
+            }
+        }
+        dirs
+    }
+
+    pub(super) fn eval_luma_sse(
+        pixels: &[[u16; 3]],
+        src_y: &[i16],
+        [vis_w, vis_h]: [usize; 2],
+        [width, height]: [usize; 2],
+        depth: u8,
+        dirs: &[Option<(usize, u32)>],
+        damping_raw: u8,
+        pri: u8,
+        sec: u8,
+        step_blocks: usize,
+    ) -> u64 {
+        let frame = Frame {
+            pixels,
+            width,
+            height,
+        };
+        let shift = depth - 8;
+        let damping = u32::from(damping_raw + shift);
+        let bcols = width / 8;
+        let brows = height / 8;
+        let sec_val = secondary(sec, shift);
+        let mut sse = 0u64;
+        for by in (0..brows).step_by(step_blocks) {
+            let y = by * 8;
+            let row_end = (y + 8).min(vis_h);
+            for bx in (0..bcols).step_by(step_blocks) {
+                let x = bx * 8;
+                let col_end = (x + 8).min(vis_w);
+                let Some((direction, variance)) = dirs[by * bcols + bx] else {
+                    for row in y..row_end {
+                        for col in x..col_end {
+                            let at = row * width + col;
+                            let d = i32::from(pixels[at][0]) - i32::from(src_y[at]);
+                            sse += (d * d) as u64;
+                        }
+                    }
+                    continue;
+                };
+                let var_shift = (variance >> 6).checked_ilog2().unwrap_or(0).min(12) as i32;
+                let luma_primary = if variance == 0 {
+                    0
+                } else {
+                    (((i32::from(pri) << shift) * (4 + var_shift)) + 8) >> 4
+                };
+                let kernel = Kernel::new(
+                    if pri == 0 { 0 } else { direction },
+                    luma_primary,
+                    sec_val,
+                    shift,
+                    damping,
+                );
+                let interior = x >= 2 && y >= 2 && x + 10 <= width && y + 10 <= height;
+                for row in y..row_end {
+                    for col in x..col_end {
+                        let at = row * width + col;
+                        let val = if !kernel.enabled {
+                            pixels[at][0]
+                        } else if interior {
+                            kernel.sample::<true>(&frame, col, row, 0)
+                        } else {
+                            kernel.sample::<false>(&frame, col, row, 0)
+                        };
+                        let d = i32::from(val) - i32::from(src_y[at]);
+                        sse += (d * d) as u64;
+                    }
+                }
+            }
+        }
+        sse
+    }
+
+    pub(super) fn eval_chroma_sse(
+        pixels: &[[u16; 3]],
+        src_u: &[i16],
+        src_v: &[i16],
+        [vis_w, vis_h]: [usize; 2],
+        [width, height]: [usize; 2],
+        depth: u8,
+        dirs: &[Option<(usize, u32)>],
+        damping_raw: u8,
+        pri: u8,
+        sec: u8,
+        step_blocks: usize,
+    ) -> u64 {
+        let frame = Frame {
+            pixels,
+            width,
+            height,
+        };
+        let shift = depth - 8;
+        let damping = u32::from(damping_raw + shift);
+        let bcols = width / 8;
+        let brows = height / 8;
+        let pri_val = i32::from(pri) << shift;
+        let sec_val = secondary(sec, shift);
+        let mut sse = 0u64;
+        for by in (0..brows).step_by(step_blocks) {
+            let y = by * 8;
+            let row_end = (y + 8).min(vis_h);
+            for bx in (0..bcols).step_by(step_blocks) {
+                let x = bx * 8;
+                let col_end = (x + 8).min(vis_w);
+                let Some((direction, _)) = dirs[by * bcols + bx] else {
+                    for row in y..row_end {
+                        for col in x..col_end {
+                            let at = row * width + col;
+                            let du = i32::from(pixels[at][1]) - i32::from(src_u[at]);
+                            let dv = i32::from(pixels[at][2]) - i32::from(src_v[at]);
+                            sse += (du * du + dv * dv) as u64;
+                        }
+                    }
+                    continue;
+                };
+                let kernel = Kernel::new(
+                    if pri == 0 { 0 } else { direction },
+                    pri_val,
+                    sec_val,
+                    shift,
+                    damping - 1,
+                );
+                let interior = x >= 2 && y >= 2 && x + 10 <= width && y + 10 <= height;
+                for row in y..row_end {
+                    for col in x..col_end {
+                        let at = row * width + col;
+                        let (vu, vv) = if !kernel.enabled {
+                            (pixels[at][1], pixels[at][2])
+                        } else if interior {
+                            (
+                                kernel.sample::<true>(&frame, col, row, 1),
+                                kernel.sample::<true>(&frame, col, row, 2),
+                            )
+                        } else {
+                            (
+                                kernel.sample::<false>(&frame, col, row, 1),
+                                kernel.sample::<false>(&frame, col, row, 2),
+                            )
+                        };
+                        let du = i32::from(vu) - i32::from(src_u[at]);
+                        let dv = i32::from(vv) - i32::from(src_v[at]);
+                        sse += (du * du + dv * dv) as u64;
+                    }
+                }
+            }
+        }
+        sse
+    }
+
     pub(super) fn apply(
         &self,
         pixels: &mut [[u16; 3]],

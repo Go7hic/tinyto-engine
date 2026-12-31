@@ -1,13 +1,14 @@
 //! Quantized square AV1 intra transforms and their reconstructed references.
 
 #[path = "quant_probability.rs"]
-mod probability;
+pub(super) mod probability;
 mod read;
 
 use std::num::NonZeroU8;
 use std::sync::Arc;
 
 use super::range::RangeWriter;
+use super::rdoq;
 use super::residual::{sign_context, CoefficientCdfs, Neighbor, DC_SIGN};
 use super::segments::Segments;
 use super::{
@@ -82,9 +83,9 @@ const fn diagonal_scan<const SIDE: usize, const COUNT: usize>() -> [usize; COUNT
 }
 
 #[derive(Clone, Copy)]
-struct TransformCdfs<const EOB: usize, const EXTRA: usize> {
-    skip: [[u16; 3]; 4],
-    coefficients: CoefficientCdfs<EOB, EXTRA>,
+pub(in crate::encode) struct TransformCdfs<const EOB: usize, const EXTRA: usize> {
+    pub(in crate::encode) skip: [[u16; 3]; 4],
+    pub(in crate::encode) coefficients: CoefficientCdfs<EOB, EXTRA>,
 }
 
 struct Plane<const COUNT: usize> {
@@ -106,9 +107,11 @@ enum Transforms {
 pub(super) struct QuantizedBlock {
     pub(super) luma: Mode,
     luma_angle_delta: i8,
+    pub(super) luma_tx_type: u8,
     pub(super) chroma: Mode,
     chroma_angle_delta: i8,
     pub(super) alphas: [i8; 2],
+    ac: [i32; 3],
     transforms: Transforms,
 }
 
@@ -124,14 +127,22 @@ impl QuantizedBlock {
         }
     }
 
-    fn cost(&self) -> i64 {
-        fn cost_of<const N: usize>(planes: &Planes<N>) -> i64 {
-            4 * planes.values[0].cost + planes.values[1].cost + planes.values[2].cost
+    fn unified_cost(&self, base_ac_sq: i64) -> i64 {
+        fn cost_of<const N: usize>(planes: &Planes<N>, ac: [i32; 3], base_ac_sq: i64) -> i64 {
+            let mut total = 0i128;
+            for p in 0..3 {
+                let c = planes.values[p].cost;
+                if c != 0 {
+                    let ac_sq = i128::from(ac[p]) * i128::from(ac[p]);
+                    total += (i128::from(c) * i128::from(base_ac_sq)) / ac_sq.max(1);
+                }
+            }
+            total as i64
         }
         match &self.transforms {
-            Transforms::Tx8(planes) => cost_of(planes),
-            Transforms::Tx16(planes) => cost_of(planes),
-            Transforms::Tx32(planes) => cost_of(planes),
+            Transforms::Tx8(planes) => cost_of(planes, self.ac, base_ac_sq),
+            Transforms::Tx16(planes) => cost_of(planes, self.ac, base_ac_sq),
+            Transforms::Tx32(planes) => cost_of(planes, self.ac, base_ac_sq),
         }
     }
 
@@ -149,7 +160,9 @@ impl QuantizedBlock {
 
 struct References<const SIDE: usize> {
     top: [i32; SIDE],
+    top_right: [i32; SIDE],
     left: [i32; SIDE],
+    bottom_left: [i32; SIDE],
     corner: i32,
     dc: i32,
 }
@@ -160,12 +173,15 @@ impl<const SIDE: usize> References<SIDE> {
             Mode::Dc => self.dc,
             Mode::Vertical => self.top[i % SIDE],
             Mode::Horizontal => self.left[i / SIDE],
-            Mode::Smooth | Mode::SmoothVertical | Mode::SmoothHorizontal => {
-                self.smooth(mode, i % SIDE, i / SIDE)
-            }
+            Mode::D45 => self.zone1(i, 64),
+            Mode::D67 => self.zone1(i, 27),
             Mode::D135 => self.diagonal(i, 64, 64),
             Mode::D113 => self.diagonal(i, 27, 151),
             Mode::D157 => self.diagonal(i, 151, 27),
+            Mode::D203 => self.zone3(i, 27),
+            Mode::Smooth | Mode::SmoothVertical | Mode::SmoothHorizontal => {
+                self.smooth(mode, i % SIDE, i / SIDE)
+            }
             Mode::Paeth => {
                 let top = self.top[i % SIDE];
                 let left = self.left[i / SIDE];
@@ -181,6 +197,64 @@ impl<const SIDE: usize> References<SIDE> {
                     self.corner
                 }
             }
+        }
+    }
+
+    fn predict_angle(&self, i: usize, angle: u16, slope: [i32; 2]) -> i32 {
+        if angle < 90 {
+            self.zone1(i, slope[0])
+        } else if angle < 180 {
+            self.diagonal(i, slope[0], slope[1])
+        } else {
+            self.zone3(i, slope[1])
+        }
+    }
+
+    // Zone 1 (angle < 90°): projects up-right into top + top_right.
+    fn zone1(&self, i: usize, dx: i32) -> i32 {
+        let x = (i % SIDE) as i32;
+        let y = (i / SIDE) as i32;
+        let idx = (y + 1) * dx;
+        let base = (idx >> 6) + x;
+        let weight = (idx >> 1) & 31;
+        let max_base = (2 * SIDE - 1) as i32;
+        let sample = |k: usize| {
+            if k < SIDE {
+                self.top[k]
+            } else {
+                self.top_right[k - SIDE]
+            }
+        };
+        if base < max_base {
+            let a = sample(base as usize);
+            let b = sample((base + 1) as usize);
+            a + (((b - a) * weight + 16) >> 5)
+        } else {
+            self.top_right[SIDE - 1]
+        }
+    }
+
+    // Zone 3 (angle > 180°): projects down-left into left + bottom_left.
+    fn zone3(&self, i: usize, dy: i32) -> i32 {
+        let x = (i % SIDE) as i32;
+        let y = (i / SIDE) as i32;
+        let idx = (x + 1) * dy;
+        let base = (idx >> 6) + y;
+        let weight = (idx >> 1) & 31;
+        let max_base = (2 * SIDE - 1) as i32;
+        let sample = |k: usize| {
+            if k < SIDE {
+                self.left[k]
+            } else {
+                self.bottom_left[k - SIDE]
+            }
+        };
+        if base < max_base {
+            let a = sample(base as usize);
+            let b = sample((base + 1) as usize);
+            a + (((b - a) * weight + 16) >> 5)
+        } else {
+            self.bottom_left[SIDE - 1]
         }
     }
 
@@ -273,12 +347,21 @@ impl Pixels {
 
 pub(super) struct QuantizedTile {
     stride: usize,
+    mi_width: usize,
+    mi_height: usize,
     pixels: Pixels,
+    top_right_border: Option<[[i16; 3]; 32]>,
     source: Option<Arc<SourcePlanes>>,
     format: ColorFormat,
     center: i32,
     sample_max: i32,
     qindex: u8,
+    base_q_ctx: usize,
+    base_ac_sq: i64,
+    use_rdoq: bool,
+    sb_x: usize,
+    sb_y: usize,
+    sb_luma_ctx: [u8; 64],
     ac_table: &'static [i32; 256],
     dc_table: &'static [i32; 256],
     neighbors: Vec<[Neighbor; 3]>,
@@ -301,8 +384,8 @@ pub(super) struct QuantizedTile {
     tx16: TransformCdfs<10, 7>,
     tx32: TransformCdfs<12, 9>,
     dc_sign: [[[u16; 3]; 3]; 2],
-    intra_transform8: [[u16; 6]; 7],
-    intra_transform16: [[u16; 6]; 7],
+    intra_transform8: [[u16; 6]; 13],
+    intra_transform16: [[u16; 6]; 13],
 }
 
 impl QuantizedTile {
@@ -345,12 +428,15 @@ impl QuantizedTile {
         source: Arc<SourcePlanes>,
         width: usize,
         height: usize,
+        _vis_width: usize,
+        _vis_height: usize,
         qindex: u8,
         format: ColorFormat,
         search: Search,
         sb_x: usize,
         sb_y: usize,
         top: Option<&[[i16; 3]; 64]>,
+        top_right: Option<&[[i16; 3]; 64]>,
         left: Option<&[[i16; 3]; 64]>,
         corner: Option<[i16; 3]>,
     ) -> Self {
@@ -366,7 +452,7 @@ impl QuantizedTile {
                 buf[(r + 1) * 65] = px;
             }
         }
-        Self::new_inner(
+        let mut tile = Self::new_inner(
             width,
             height,
             qindex,
@@ -375,7 +461,13 @@ impl QuantizedTile {
             Pixels::Local { buf, sb_x, sb_y },
             Some(source),
             false,
-        )
+        );
+        tile.mi_width = width;
+        tile.mi_height = height;
+        tile.top_right_border = top_right.map(|tr| *tr.first_chunk::<32>().unwrap());
+        tile.sb_x = sb_x;
+        tile.sb_y = sb_y;
+        tile
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -398,8 +490,14 @@ impl QuantizedTile {
                 ..
             } => (blocks, residual, chroma_angle_rate),
             _ => (
-                PhotoBlockOptions::default(),
-                PhotoResidualOptions::default(),
+                PhotoBlockOptions {
+                    limit_to_16x16: false,
+                    directional_chroma: false,
+                },
+                PhotoResidualOptions {
+                    coefficient_level_strength: [0; 2],
+                    large_solid_blocks: false,
+                },
                 None,
             ),
         };
@@ -423,12 +521,21 @@ impl QuantizedTile {
             source.is_some() && (matrix[0] != PhotoMatrixLevel::Flat || matrix[1] != PhotoMatrixLevel::Flat);
         let mut tile = Self {
             stride: width,
+            mi_width: width,
+            mi_height: height,
             pixels,
+            top_right_border: None,
             source,
             format,
             center,
             sample_max: center * 2 - 1,
             qindex,
+            base_q_ctx: context,
+            base_ac_sq: i64::from(ac[0]) * i64::from(ac[0]),
+            use_rdoq: matches!(search, Search::Photo { .. }),
+            sb_x: 0,
+            sb_y: 0,
+            sb_luma_ctx: [0; 64],
             ac_table,
             dc_table,
             neighbors: if with_neighbors {
@@ -458,16 +565,8 @@ impl QuantizedTile {
             tx16: probability::TX16[context],
             tx32: probability::TX32[context],
             dc_sign: DC_SIGN,
-            intra_transform8: [[6554, 13107, 19661, 26214, 32768, 0]; 7],
-            intra_transform16: [
-                [1127, 12814, 22772, 27483, 32768, 0],
-                [145, 6761, 11980, 26667, 32768, 0],
-                [362, 5887, 11678, 16725, 32768, 0],
-                [47, 5537, 12576, 21499, 32768, 0],
-                [25, 2914, 23134, 27903, 32768, 0],
-                [60, 4470, 11749, 23991, 32768, 0],
-                [37, 3332, 14511, 21448, 32768, 0],
-            ],
+            intra_transform8: super::probability::INTRA_TX_8,
+            intra_transform16: super::probability::INTRA_TX_16,
         };
         tile.refresh_qmatrix_recips();
         tile
@@ -509,6 +608,21 @@ impl QuantizedTile {
         (bottom, right)
     }
 
+    pub(super) fn extract_sb_pixels(&self, dst: &mut [[u16; 3]], stride: usize, sb_x: usize, sb_y: usize, coded_width: usize, coded_height: usize) {
+        let Pixels::Local { buf, .. } = &self.pixels else {
+            unreachable!("extract_sb_pixels requires Local pixel buffer");
+        };
+        let rows = 64.min(coded_height - sb_y);
+        let cols = 64.min(coded_width - sb_x);
+        for r in 0..rows {
+            let src_row = &buf[(r + 1) * 65 + 1..(r + 1) * 65 + 1 + cols];
+            let dst_row = &mut dst[(sb_y + r) * stride + sb_x..(sb_y + r) * stride + sb_x + cols];
+            for (d, s) in dst_row.iter_mut().zip(src_row) {
+                *d = [s[0] as u16, s[1] as u16, s[2] as u16];
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn analyze_partition(
         &mut self,
@@ -538,28 +652,12 @@ impl QuantizedTile {
         } else {
             0
         };
+        if may_keep && rd_partition && side == 32 && block.width == 32 && block.height == 32 && !self.block_options.limit_to_16x16 {
+            self.compare_split_32(&block, segment, segments, ops);
+            return;
+        }
         if may_keep && rd_partition && side == 16 && block.width == 16 && block.height == 16 {
-            let (parent, split) = self.compare_split(&block);
-            if let Some(parts) = split {
-                ops.push(PartitionOp::Split { x, y, side });
-                for (i, part) in parts.into_iter().enumerate() {
-                    ops.push(PartitionOp::Block {
-                        x: x + (i % 2) * half,
-                        y: y + (i / 2) * half,
-                        side: half,
-                        segment,
-                        quantized: part,
-                    });
-                }
-            } else {
-                ops.push(PartitionOp::Block {
-                    x,
-                    y,
-                    side,
-                    segment,
-                    quantized: parent,
-                });
-            }
+            let _ = self.compare_split_16(&block, segment, segments, ops);
             return;
         }
         if may_keep && self.should_keep(&block) {
@@ -724,38 +822,65 @@ impl QuantizedTile {
         true
     }
 
-    pub(super) fn compare_split(
+    fn compare_split_16(
         &mut self,
         block: &Block<'_>,
-    ) -> (QuantizedBlock, Option<[QuantizedBlock; 4]>) {
+        parent_segment: u8,
+        segments: Option<&Segments>,
+        ops: &mut Vec<PartitionOp>,
+    ) -> i64 {
         const HALF: usize = 8;
         const SIDE: usize = 16;
         debug_assert_eq!(block.block_width, SIDE);
+        if let Some(segments) = segments {
+            self.set_qindex(segments.qindex(parent_segment));
+        }
         let samples = self.block_samples::<SIDE, 256>(block);
+        let saved_ctx = self.sb_luma_ctx;
         let parent = self.prepare_square::<SIDE, 256>(block, &samples, Transforms::Tx16);
-        // A split pays extra mode and partition bits. Each child cost is nonnegative.
-        let signal = 6 * i64::from(self.ac[0]).pow(2);
-        let mut remaining = parent.cost() - signal;
+        let parent_cost = parent.unified_cost(self.base_ac_sq);
+        let base_lambda = (self.base_ac_sq * 11) / 100;
+        let signal = 5 * base_lambda;
+        let mut remaining = parent_cost - signal;
         if remaining <= 0 {
-            return (parent, None);
+            ops.push(PartitionOp::Block {
+                x: block.x,
+                y: block.y,
+                side: SIDE,
+                segment: parent_segment,
+                quantized: parent,
+            });
+            return parent_cost;
         }
 
+        let parent_ctx = self.sb_luma_ctx;
+        self.sb_luma_ctx = saved_ctx;
         let stride = self.stride;
         let reconstructed: [[i32; 3]; SIDE * SIDE] = std::array::from_fn(|i| {
             let px = block.x + i % SIDE;
             let py = block.y + i / SIDE;
             std::array::from_fn(|p| self.pixels.get_xy(stride, px, py, p))
         });
-        let mut children = [const { None }; 4];
+        let mut children: [Option<(u8, QuantizedBlock)>; 4] = [const { None }; 4];
+        let mut child_total = signal;
         for (i, child) in children.iter_mut().enumerate() {
             let x = (i % 2) * HALF;
             let y = (i / 2) * HALF;
             let child_block = Block::new(block.picture, block.x + x, block.y + y, HALF, HALF);
+            let child_seg = if let Some(segments) = segments {
+                let s = segments.choose(&child_block);
+                self.set_qindex(segments.qindex(s));
+                s
+            } else {
+                0
+            };
             let child_samples =
                 std::array::from_fn(|j| samples[(y + j / HALF) * SIDE + x + j % HALF]);
             let candidate =
                 self.prepare_square::<HALF, 64>(&child_block, &child_samples, Transforms::Tx8);
-            remaining -= candidate.cost();
+            let c_cost = candidate.unified_cost(self.base_ac_sq);
+            child_total += c_cost;
+            remaining -= c_cost;
             if remaining <= 0 {
                 for (i, rgb) in reconstructed.into_iter().enumerate() {
                     let px = block.x + i % SIDE;
@@ -764,11 +889,116 @@ impl QuantizedTile {
                         self.pixels.set_xy(stride, px, py, p, value);
                     }
                 }
-                return (parent, None);
+                self.sb_luma_ctx = parent_ctx;
+                ops.push(PartitionOp::Block {
+                    x: block.x,
+                    y: block.y,
+                    side: SIDE,
+                    segment: parent_segment,
+                    quantized: parent,
+                });
+                return parent_cost;
             }
-            *child = Some(candidate);
+            *child = Some((child_seg, candidate));
         }
-        (parent, Some(children.map(Option::unwrap)))
+        ops.push(PartitionOp::Split {
+            x: block.x,
+            y: block.y,
+            side: SIDE,
+        });
+        for (i, item) in children.into_iter().enumerate() {
+            let (child_seg, part) = item.unwrap();
+            ops.push(PartitionOp::Block {
+                x: block.x + (i % 2) * HALF,
+                y: block.y + (i / 2) * HALF,
+                side: HALF,
+                segment: child_seg,
+                quantized: part,
+            });
+        }
+        child_total
+    }
+
+    fn compare_split_32(
+        &mut self,
+        block: &Block<'_>,
+        parent_segment: u8,
+        segments: Option<&Segments>,
+        ops: &mut Vec<PartitionOp>,
+    ) {
+        const HALF: usize = 16;
+        const SIDE: usize = 32;
+        debug_assert_eq!(block.block_width, SIDE);
+        if let Some(segments) = segments {
+            self.set_qindex(segments.qindex(parent_segment));
+        }
+        let samples = self.block_samples::<SIDE, 1024>(block);
+        let saved_ctx = self.sb_luma_ctx;
+        let parent = self.prepare_square::<SIDE, 1024>(block, &samples, |planes| {
+            Transforms::Tx32(Box::new(planes))
+        });
+        let parent_cost = parent.unified_cost(self.base_ac_sq);
+        let base_lambda = (self.base_ac_sq * 11) / 100;
+        let signal = 6 * base_lambda;
+        if parent_cost <= signal {
+            ops.push(PartitionOp::Block {
+                x: block.x,
+                y: block.y,
+                side: SIDE,
+                segment: parent_segment,
+                quantized: parent,
+            });
+            return;
+        }
+
+        let parent_ctx = self.sb_luma_ctx;
+        self.sb_luma_ctx = saved_ctx;
+        let stride = self.stride;
+        let reconstructed: Vec<[i32; 3]> = (0..SIDE * SIDE)
+            .map(|i| {
+                let px = block.x + i % SIDE;
+                let py = block.y + i / SIDE;
+                std::array::from_fn(|p| self.pixels.get_xy(stride, px, py, p))
+            })
+            .collect();
+        let mut sub_ops = Vec::with_capacity(21);
+        sub_ops.push(PartitionOp::Split {
+            x: block.x,
+            y: block.y,
+            side: SIDE,
+        });
+        let mut remaining = parent_cost - signal;
+        for i in 0..4 {
+            let cx = block.x + (i % 2) * HALF;
+            let cy = block.y + (i / 2) * HALF;
+            let child_block = Block::new(block.picture, cx, cy, HALF, HALF);
+            let child_seg = if let Some(segments) = segments {
+                segments.choose(&child_block)
+            } else {
+                0
+            };
+            let c_cost = self.compare_split_16(&child_block, child_seg, segments, &mut sub_ops);
+            remaining -= c_cost;
+            if remaining <= 0 {
+                for (j, rgb) in reconstructed.into_iter().enumerate() {
+                    let px = block.x + j % SIDE;
+                    let py = block.y + j / SIDE;
+                    for (p, value) in rgb.into_iter().enumerate() {
+                        self.pixels.set_xy(stride, px, py, p, value);
+                    }
+                }
+                self.sb_luma_ctx = parent_ctx;
+                ops.push(PartitionOp::Block {
+                    x: block.x,
+                    y: block.y,
+                    side: SIDE,
+                    segment: parent_segment,
+                    quantized: parent,
+                });
+                return;
+            }
+        }
+        ops.extend(sub_ops);
     }
 
     pub(super) fn prepare(&mut self, block: &Block<'_>) -> QuantizedBlock {
@@ -838,14 +1068,16 @@ impl QuantizedTile {
         pixels: &[[i32; 3]; COUNT],
         transforms: impl FnOnce(Planes<COUNT>) -> Transforms,
     ) -> QuantizedBlock {
-        let ((luma, luma_angle_delta), (chroma, chroma_angle_delta), alphas, planes) =
+        let ((luma, luma_angle_delta, luma_tx_type), (chroma, chroma_angle_delta), alphas, planes) =
             self.prepare_planes::<SIDE, COUNT>(block, pixels);
         QuantizedBlock {
             luma,
             luma_angle_delta,
+            luma_tx_type,
             chroma,
             chroma_angle_delta,
             alphas,
+            ac: self.ac,
             transforms: transforms(planes),
         }
     }
@@ -854,7 +1086,7 @@ impl QuantizedTile {
         &mut self,
         block: &Block<'_>,
         pixels: &[[i32; 3]; COUNT],
-    ) -> ((Mode, i8), (Mode, i8), [i8; 2], Planes<COUNT>) {
+    ) -> ((Mode, i8, u8), (Mode, i8), [i8; 2], Planes<COUNT>) {
         if self.format.monochrome() {
             let reference: References<SIDE> = self.references(0, block.x, block.y);
             let source: [i32; COUNT] = dct::forward::<SIDE, COUNT>(
@@ -915,7 +1147,9 @@ impl QuantizedTile {
                     let shortlist = angles::luma_shortlist(
                         pixels,
                         &reference.top,
+                        &reference.top_right,
                         &reference.left,
+                        &reference.bottom_left,
                         reference.corner,
                     );
                     for angle in shortlist {
@@ -928,9 +1162,10 @@ impl QuantizedTile {
                         if selected_y.cost <= luma_rate * cost {
                             continue;
                         }
-                        let [dx, dy] = angle.slope;
                         let prediction = dct::forward::<SIDE, COUNT>(
-                            std::array::from_fn(|i| reference.diagonal(i, dx, dy) - self.center),
+                            std::array::from_fn(|i| {
+                                reference.predict_angle(i, angle.angle, angle.slope) - self.center
+                            }),
                             self.format.ten_bit(),
                         );
                         let candidate = self.quantize::<SIDE, COUNT>(
@@ -947,9 +1182,17 @@ impl QuantizedTile {
                     }
                 }
             }
-            self.reconstruct::<SIDE, COUNT>(0, block, &selected_y, luma, |i| {
+            let luma_tx_type = self.refine_luma_tx_type::<SIDE, COUNT>(
+                pixels,
+                &reference,
+                luma,
+                refined_angle,
+                &mut selected_y,
+                weights,
+            );
+            self.reconstruct::<SIDE, COUNT>(0, block, &selected_y, luma, luma_tx_type, |i| {
                 if let Some(angle) = refined_angle {
-                    reference.diagonal(i, angle.slope[0], angle.slope[1])
+                    reference.predict_angle(i, angle.angle, angle.slope)
                 } else {
                     reference.predict(luma, i)
                 }
@@ -965,13 +1208,17 @@ impl QuantizedTile {
                 cost: 0,
             };
             return (
-                (luma, refined_angle.map_or(0, |angle| angle.delta)),
+                (luma, refined_angle.map_or(0, |angle| angle.delta), luma_tx_type),
                 (Mode::Dc, 0),
                 [0; 2],
                 Planes {
                     values: [selected_y, empty_u, empty_v],
                 },
             );
+        }
+
+        if self.use_rdoq {
+            return self.prepare_planes_rdoq::<SIDE, COUNT>(block, pixels);
         }
 
         let references: [References<SIDE>; 3] =
@@ -1059,9 +1306,9 @@ impl QuantizedTile {
                     let evaluate = |plane: usize| {
                         let reference = &references[plane];
                         let samples = if let Some(angle) = angle {
-                            let [dx, dy] = angle.slope;
                             std::array::from_fn(|i| {
-                                pixels[i][plane] - reference.diagonal(i, dx, dy)
+                                pixels[i][plane]
+                                    - reference.predict_angle(i, angle.angle, angle.slope)
                             })
                         } else {
                             std::array::from_fn(|i| pixels[i][plane] - reference.predict(mode, i))
@@ -1138,7 +1385,14 @@ impl QuantizedTile {
                 && selected_y.cost > minimum_rate * luma_rate
             {
                 let edge = &references[0];
-                let shortlist = angles::luma_shortlist(pixels, &edge.top, &edge.left, edge.corner);
+                let shortlist = angles::luma_shortlist(
+                    pixels,
+                    &edge.top,
+                    &edge.top_right,
+                    &edge.left,
+                    &edge.bottom_left,
+                    edge.corner,
+                );
                 for angle in shortlist {
                     let pred_rate = if matches!(angle.mode, Mode::Horizontal | Mode::Vertical) {
                         4
@@ -1149,9 +1403,10 @@ impl QuantizedTile {
                     if selected_y.cost <= luma_rate * cost {
                         continue;
                     }
-                    let [dx, dy] = angle.slope;
                     let prediction = dct::forward::<SIDE, COUNT>(
-                        std::array::from_fn(|i| edge.diagonal(i, dx, dy) - self.center),
+                        std::array::from_fn(|i| {
+                            edge.predict_angle(i, angle.angle, angle.slope) - self.center
+                        }),
                         self.format.ten_bit(),
                     );
                     let candidate = self.quantize::<SIDE, COUNT>(
@@ -1168,9 +1423,17 @@ impl QuantizedTile {
                 }
             }
         }
-        self.reconstruct::<SIDE, COUNT>(0, block, &selected_y, luma, |i| {
+        let luma_tx_type = self.refine_luma_tx_type::<SIDE, COUNT>(
+            pixels,
+            &references[0],
+            luma,
+            refined_angle,
+            &mut selected_y,
+            weights(0),
+        );
+        self.reconstruct::<SIDE, COUNT>(0, block, &selected_y, luma, luma_tx_type, |i| {
             if let Some(angle) = refined_angle {
-                references[0].diagonal(i, angle.slope[0], angle.slope[1])
+                references[0].predict_angle(i, angle.angle, angle.slope)
             } else {
                 references[0].predict(luma, i)
             }
@@ -1232,11 +1495,10 @@ impl QuantizedTile {
         }
         let sample_max = self.sample_max;
         for (p, value) in [&selected_u, &selected_v].into_iter().enumerate() {
-            self.reconstruct::<SIDE, COUNT>(p + 1, block, value, chroma, |i| {
+            self.reconstruct::<SIDE, COUNT>(p + 1, block, value, chroma, 1, |i| {
                 if alphas == [0; 2] {
                     if let Some(angle) = chroma_angle {
-                        let [dx, dy] = angle.slope;
-                        references[p + 1].diagonal(i, dx, dy)
+                        references[p + 1].predict_angle(i, angle.angle, angle.slope)
                     } else {
                         references[p + 1].predict(chroma, i)
                     }
@@ -1246,7 +1508,7 @@ impl QuantizedTile {
             });
         }
         (
-            (luma, refined_angle.map_or(0, |angle| angle.delta)),
+            (luma, refined_angle.map_or(0, |angle| angle.delta), luma_tx_type),
             (chroma, chroma_angle.map_or(0, |angle| angle.delta)),
             alphas,
             Planes {
@@ -1255,15 +1517,685 @@ impl QuantizedTile {
         )
     }
 
+    fn neighbor_luma_ctx(&self, x: usize, y: usize) -> (usize, usize) {
+        let lx = (x.saturating_sub(self.sb_x)) / MIN_BLOCK;
+        let ly = (y.saturating_sub(self.sb_y)) / MIN_BLOCK;
+        let above = if ly > 0 && lx < 8 && ly <= 8 {
+            usize::from(self.sb_luma_ctx[(ly - 1) * 8 + lx])
+        } else {
+            0
+        };
+        let left = if lx > 0 && lx <= 8 && ly < 8 {
+            usize::from(self.sb_luma_ctx[ly * 8 + (lx - 1)])
+        } else {
+            0
+        };
+        (above, left)
+    }
+
+    fn set_sb_luma_ctx(&mut self, x: usize, y: usize, side: usize, mode: Mode) {
+        if x < self.sb_x || y < self.sb_y {
+            return;
+        }
+        let lx = (x - self.sb_x) / MIN_BLOCK;
+        let ly = (y - self.sb_y) / MIN_BLOCK;
+        let span = (side / MIN_BLOCK).max(1);
+        let ctx = mode.luma_context() as u8;
+        for dy in 0..span {
+            if ly + dy >= 8 {
+                break;
+            }
+            for dx in 0..span {
+                if lx + dx >= 8 {
+                    break;
+                }
+                self.sb_luma_ctx[(ly + dy) * 8 + (lx + dx)] = ctx;
+            }
+        }
+    }
+
+    fn prepare_planes_rdoq<const SIDE: usize, const COUNT: usize>(
+        &mut self,
+        block: &Block<'_>,
+        pixels: &[[i32; 3]; COUNT],
+    ) -> ((Mode, i8, u8), (Mode, i8), [i8; 2], Planes<COUNT>) {
+        let tables = rdoq::tables();
+        let (above_ctx, left_ctx) = self.neighbor_luma_ctx(block.x, block.y);
+        let references: [References<SIDE>; 3] =
+            std::array::from_fn(|plane| self.references(plane, block.x, block.y));
+        let source: [[i32; COUNT]; 3] = std::array::from_fn(|plane| {
+            dct::forward::<SIDE, COUNT>(
+                pixels.map(|pixel| pixel[plane] - self.center),
+                self.format.ten_bit(),
+            )
+        });
+        let complete = block.width == SIDE && block.height == SIDE;
+        let interior = complete && block.x != 0 && block.y != 0;
+        let y_weights = self.matrix_weights::<SIDE>(0);
+
+        let luma_mode_q8 = |mode: Mode, delta: i8| -> i64 {
+            let m = i64::from(tables.luma_mode[above_ctx][left_ctx][mode.symbol()]);
+            let a = mode
+                .angle_context()
+                .map_or(0, |c| i64::from(tables.angle[c][(3 + delta) as usize]));
+            m + a
+        };
+        let tx_cost_q8 = |mode: Mode, tx_type: u8| -> i64 {
+            if SIDE == 8 {
+                i64::from(tables.tx_type8[mode as usize][usize::from(tx_type)])
+            } else if SIDE == 16 {
+                i64::from(tables.tx_type16[mode as usize][usize::from(tx_type)])
+            } else {
+                0
+            }
+        };
+
+        // Evaluate luma modes with exact CDF mode + angle + DCT_DCT tx_type costs,
+        // keeping the top 3 distinct candidates for joint ADST transform search.
+        let mut top3: [Option<(Mode, Option<angles::IntraAngle>, Plane<COUNT>)>; 3] =
+            [const { None }; 3];
+        let mut insert_top = |mode: Mode, angle: Option<angles::IntraAngle>, plane: Plane<COUNT>| {
+            let cost = plane.cost;
+            let mut item = (mode, angle, plane);
+            for slot in &mut top3 {
+                match slot {
+                    None => {
+                        *slot = Some(item);
+                        return;
+                    }
+                    Some(existing) if cost < existing.2.cost => {
+                        std::mem::swap(existing, &mut item);
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        // Fast-path DCT evaluation for DC, Vertical, Horizontal.
+        {
+            let scale = if SIDE == 32 { 4 } else { 8 };
+            let dc_pred = (references[0].dc - self.center) * SIDE as i32 * scale;
+            let dc_plane = self.quantize_q8::<SIDE, COUNT>(
+                |i| source[0][i] - if i == 0 { dc_pred } else { 0 },
+                0,
+                luma_mode_q8(Mode::Dc, 0),
+                tx_cost_q8(Mode::Dc, 1),
+                y_weights,
+            );
+            insert_top(Mode::Dc, None, dc_plane);
+        }
+        if block.y > 0 {
+            let edge = dct::forward_repeated_edge(&references[0].top, self.center);
+            let p = self.quantize_q8::<SIDE, COUNT>(
+                |i| source[0][i] - if i < SIDE { edge[i] } else { 0 },
+                0,
+                luma_mode_q8(Mode::Vertical, 0),
+                tx_cost_q8(Mode::Vertical, 1),
+                y_weights,
+            );
+            insert_top(Mode::Vertical, None, p);
+        }
+        if block.x > 0 {
+            let edge = dct::forward_repeated_edge(&references[0].left, self.center);
+            let p = self.quantize_q8::<SIDE, COUNT>(
+                |i| source[0][i] - if i % SIDE == 0 { edge[i / SIDE] } else { 0 },
+                0,
+                luma_mode_q8(Mode::Horizontal, 0),
+                tx_cost_q8(Mode::Horizontal, 1),
+                y_weights,
+            );
+            insert_top(Mode::Horizontal, None, p);
+        }
+        if complete {
+            let extra_modes: [(Mode, bool); 10] = [
+                (Mode::D45, block.y > 0 && self.diagonal_rate != 0),
+                (Mode::D67, block.y > 0 && self.diagonal_rate != 0),
+                (Mode::D203, block.x > 0 && self.diagonal_rate != 0),
+                (Mode::Paeth, interior),
+                (Mode::Smooth, interior),
+                (Mode::SmoothVertical, interior),
+                (Mode::SmoothHorizontal, interior),
+                (Mode::D135, interior && self.diagonal_rate != 0),
+                (Mode::D113, interior && self.diagonal_rate != 0),
+                (Mode::D157, interior && self.diagonal_rate != 0),
+            ];
+            for (mode, valid) in extra_modes {
+                if !valid {
+                    continue;
+                }
+                let pred = dct::forward::<SIDE, COUNT>(
+                    std::array::from_fn(|i| references[0].predict(mode, i) - self.center),
+                    self.format.ten_bit(),
+                );
+                let p = self.quantize_q8::<SIDE, COUNT>(
+                    |i| source[0][i] - pred[i],
+                    0,
+                    luma_mode_q8(mode, 0),
+                    tx_cost_q8(mode, 1),
+                    y_weights,
+                );
+                insert_top(mode, None, p);
+            }
+            if interior && self.prediction.luma_angle_rate.is_some() {
+                let edge = &references[0];
+                let shortlist = angles::luma_shortlist(
+                    pixels,
+                    &edge.top,
+                    &edge.top_right,
+                    &edge.left,
+                    &edge.bottom_left,
+                    edge.corner,
+                );
+                for angle in shortlist {
+                    let pred = dct::forward::<SIDE, COUNT>(
+                        std::array::from_fn(|i| {
+                            edge.predict_angle(i, angle.angle, angle.slope) - self.center
+                        }),
+                        self.format.ten_bit(),
+                    );
+                    let p = self.quantize_q8::<SIDE, COUNT>(
+                        |i| source[0][i] - pred[i],
+                        0,
+                        luma_mode_q8(angle.mode, angle.delta),
+                        tx_cost_q8(angle.mode, 1),
+                        y_weights,
+                    );
+                    insert_top(angle.mode, Some(angle), p);
+                }
+            }
+        }
+
+        // Joint transform type search (ADST_ADST, ADST_DCT, DCT_ADST) over top 3 luma modes.
+        let (mut luma, mut refined_angle, mut selected_y) = top3[0].take().unwrap();
+        let mut luma_tx_type = 1u8;
+        if SIDE <= 16 {
+            let try_adst_for = |mode: Mode,
+                                angle: Option<angles::IntraAngle>,
+                                best_luma: &mut Mode,
+                                best_angle: &mut Option<angles::IntraAngle>,
+                                best_plane: &mut Plane<COUNT>,
+                                best_tx: &mut u8| {
+                let m_q8 = luma_mode_q8(mode, angle.map_or(0, |a| a.delta));
+                let residual: [i32; COUNT] = std::array::from_fn(|i| {
+                    let pred = if let Some(a) = angle {
+                        references[0].predict_angle(i, a.angle, a.slope)
+                    } else {
+                        references[0].predict(mode, i)
+                    };
+                    pixels[i][0] - pred
+                });
+                for tx_type in [2u8, 3, 4] {
+                    let coeffs = dct::forward_mixed::<SIDE, COUNT>(residual, tx_type_axes(tx_type));
+                    let cand = self.quantize_q8::<SIDE, COUNT>(
+                        |i| coeffs[i],
+                        0,
+                        m_q8,
+                        tx_cost_q8(mode, tx_type),
+                        y_weights,
+                    );
+                    if cand.cost < best_plane.cost {
+                        *best_luma = mode;
+                        *best_angle = angle;
+                        *best_plane = cand;
+                        *best_tx = tx_type;
+                    }
+                }
+            };
+            if selected_y.end != 0 {
+                try_adst_for(
+                    luma,
+                    refined_angle,
+                    &mut luma,
+                    &mut refined_angle,
+                    &mut selected_y,
+                    &mut luma_tx_type,
+                );
+            }
+            for slot in top3[1..].iter_mut().flatten() {
+                if slot.2.end != 0 && slot.2.cost <= selected_y.cost + selected_y.cost / 4 {
+                    try_adst_for(
+                        slot.0,
+                        slot.1,
+                        &mut luma,
+                        &mut refined_angle,
+                        &mut selected_y,
+                        &mut luma_tx_type,
+                    );
+                }
+            }
+        }
+
+        self.reconstruct::<SIDE, COUNT>(0, block, &selected_y, luma, luma_tx_type, |i| {
+            if let Some(angle) = refined_angle {
+                references[0].predict_angle(i, angle.angle, angle.slope)
+            } else {
+                references[0].predict(luma, i)
+            }
+        });
+        self.set_sb_luma_ctx(block.x, block.y, SIDE, luma);
+
+        // Chroma search AFTER luma is known, using exact CHROMA_WITH_CFL[luma] CDF costs
+        // charged ONCE (on U plane) instead of twice!
+        let chroma_mode_q8 = |mode: Mode, delta: i8| -> i64 {
+            let m = i64::from(tables.chroma_mode[luma as usize][mode.symbol()]);
+            let a = mode
+                .angle_context()
+                .map_or(0, |c| i64::from(tables.angle[c][(3 + delta) as usize]));
+            m + a
+        };
+        let u_weights = self.matrix_weights::<SIDE>(1);
+        let v_weights = self.matrix_weights::<SIDE>(2);
+
+        let mut chroma = Mode::Dc;
+        let mut chroma_angle: Option<angles::IntraAngle> = None;
+        let mut alphas = [0i8; 2];
+
+        let scale = if SIDE == 32 { 4 } else { 8 };
+        let u_dc_pred = (references[1].dc - self.center) * SIDE as i32 * scale;
+        let v_dc_pred = (references[2].dc - self.center) * SIDE as i32 * scale;
+        let mut selected_u = self.quantize_q8::<SIDE, COUNT>(
+            |i| source[1][i] - if i == 0 { u_dc_pred } else { 0 },
+            1,
+            chroma_mode_q8(Mode::Dc, 0),
+            0,
+            u_weights,
+        );
+        let mut selected_v = self.quantize_q8::<SIDE, COUNT>(
+            |i| source[2][i] - if i == 0 { v_dc_pred } else { 0 },
+            2,
+            0,
+            0,
+            v_weights,
+        );
+        let mut best_uv_cost = selected_u.cost + selected_v.cost;
+
+        if SIDE == 32 {
+            for (mode, valid) in [
+                (Mode::Vertical, block.y > 0),
+                (Mode::Horizontal, block.x > 0),
+                (Mode::D45, complete && block.y > 0),
+                (Mode::D67, complete && block.y > 0),
+                (Mode::D203, complete && block.x > 0),
+                (Mode::Smooth, interior),
+                (Mode::Paeth, interior),
+                (Mode::SmoothVertical, interior),
+                (Mode::SmoothHorizontal, interior),
+                (Mode::D135, interior),
+                (Mode::D113, interior),
+                (Mode::D157, interior),
+            ] {
+                if !valid {
+                    continue;
+                }
+                let m_q8 = chroma_mode_q8(mode, 0);
+                let eval_32 = |plane: usize, rate_q8: i64, w: Option<&[u8]>| -> Plane<COUNT> {
+                    match mode {
+                        Mode::Vertical => {
+                            let edge = dct::forward_repeated_edge(&references[plane].top, self.center);
+                            self.quantize_q8::<SIDE, COUNT>(
+                                |i| source[plane][i] - if i < SIDE { edge[i] } else { 0 },
+                                plane,
+                                rate_q8,
+                                0,
+                                w,
+                            )
+                        }
+                        Mode::Horizontal => {
+                            let edge = dct::forward_repeated_edge(&references[plane].left, self.center);
+                            self.quantize_q8::<SIDE, COUNT>(
+                                |i| source[plane][i] - if i % SIDE == 0 { edge[i / SIDE] } else { 0 },
+                                plane,
+                                rate_q8,
+                                0,
+                                w,
+                            )
+                        }
+                        _ => {
+                            let pred = dct::forward::<SIDE, COUNT>(
+                                std::array::from_fn(|i| references[plane].predict(mode, i) - self.center),
+                                self.format.ten_bit(),
+                            );
+                            self.quantize_q8::<SIDE, COUNT>(
+                                |i| source[plane][i] - pred[i],
+                                plane,
+                                rate_q8,
+                                0,
+                                w,
+                            )
+                        }
+                    }
+                };
+                let u = eval_32(1, m_q8, u_weights);
+                let v = eval_32(2, 0, v_weights);
+                if u.cost + v.cost < best_uv_cost {
+                    best_uv_cost = u.cost + v.cost;
+                    selected_u = u;
+                    selected_v = v;
+                    chroma = mode;
+                }
+            }
+        } else if self.block_options.directional_chroma && complete {
+            let available = [
+                (Mode::Vertical, block.y > 0),
+                (Mode::Horizontal, block.x > 0),
+                (Mode::Paeth, block.x > 0 && block.y > 0),
+            ];
+            let mut compare = |choice: SpatialChroma| {
+                let (mode, angle) = match choice {
+                    SpatialChroma::Base(mode) => (mode, None),
+                    SpatialChroma::Refined(angle) => (angle.mode, Some(angle)),
+                };
+                let m_q8 = chroma_mode_q8(mode, angle.map_or(0, |a| a.delta));
+                let eval = |plane: usize, rate_q8: i64, w: Option<&[u8]>| {
+                    let reference = &references[plane];
+                    let samples = if let Some(a) = angle {
+                        std::array::from_fn(|i| {
+                            pixels[i][plane] - reference.predict_angle(i, a.angle, a.slope)
+                        })
+                    } else {
+                        std::array::from_fn(|i| pixels[i][plane] - reference.predict(mode, i))
+                    };
+                    let coeffs = dct::forward_mixed::<SIDE, COUNT>(samples, chroma_adst(mode));
+                    self.quantize_q8::<SIDE, COUNT>(|i| coeffs[i], plane, rate_q8, 0, w)
+                };
+                let u = eval(1, m_q8, u_weights);
+                let v = eval(2, 0, v_weights);
+                if u.cost + v.cost < best_uv_cost {
+                    best_uv_cost = u.cost + v.cost;
+                    selected_u = u;
+                    selected_v = v;
+                    chroma = mode;
+                    chroma_angle = angle;
+                }
+            };
+            // Always try luma's mode if it's a valid non-DC spatial mode (very cheap in CHROMA_WITH_CFL[luma]!).
+            let luma_valid = match luma {
+                Mode::Dc => false,
+                Mode::Vertical | Mode::D45 | Mode::D67 => block.y > 0,
+                Mode::Horizontal | Mode::D203 => block.x > 0,
+                _ => interior,
+            };
+            if luma_valid {
+                if let Some(a) = refined_angle {
+                    compare(SpatialChroma::Refined(a));
+                } else {
+                    compare(SpatialChroma::Base(luma));
+                }
+            }
+            for choice in chroma_shortlist(
+                pixels,
+                &references,
+                available,
+                self.chroma_angle_rate.is_some(),
+            )
+            .into_iter()
+            .flatten()
+            {
+                compare(choice);
+            }
+        }
+
+        // CfL search with exact CHROMA_WITH_CFL[luma][13] + AlphaCoder Q8 bit costs.
+        let mut luma_ac = [0; COUNT];
+        if complete {
+            luma_ac = self.luma_ac::<SIDE, COUNT>(block);
+            let energy = luma_ac
+                .iter()
+                .map(|&value| i64::from(value).pow(2))
+                .sum::<i64>();
+            if energy > (COUNT as i64) * i64::from(self.center / 16).pow(2) {
+                let scales = cfl::estimate(
+                    &luma_ac,
+                    pixels,
+                    [references[1].dc, references[2].dc],
+                    energy,
+                );
+                if scales != [0; 2] {
+                    let cfl_mode_q8 = i64::from(tables.chroma_mode[luma as usize][13]);
+                    let mut try_cfl = |cand_scales: [i8; 2]| {
+                        let sig_q8 = cfl_mode_q8 + tables.cfl_alphas_cost_q8(cand_scales);
+                        let eval_cfl = |p: usize, rate_q8: i64, w: Option<&[u8]>| {
+                            let alpha = cand_scales[p];
+                            let dc = references[p + 1].dc;
+                            if alpha == 0 {
+                                let dc_term = dct::forward_constant_dc::<SIDE>(dc - self.center);
+                                self.quantize_q8::<SIDE, COUNT>(
+                                    |i| source[p + 1][i] - if i == 0 { dc_term } else { 0 },
+                                    p + 1,
+                                    rate_q8,
+                                    0,
+                                    w,
+                                )
+                            } else {
+                                let pred = dct::forward::<SIDE, COUNT>(
+                                    std::array::from_fn(|i| {
+                                        cfl::predict(dc, luma_ac[i], alpha, self.sample_max)
+                                            - self.center
+                                    }),
+                                    self.format.ten_bit(),
+                                );
+                                self.quantize_q8::<SIDE, COUNT>(
+                                    |i| source[p + 1][i] - pred[i],
+                                    p + 1,
+                                    rate_q8,
+                                    0,
+                                    w,
+                                )
+                            }
+                        };
+                        let u = eval_cfl(0, sig_q8, u_weights);
+                        let v = eval_cfl(1, 0, v_weights);
+                        if u.cost + v.cost < best_uv_cost {
+                            best_uv_cost = u.cost + v.cost;
+                            selected_u = u;
+                            selected_v = v;
+                            alphas = cand_scales;
+                            chroma = Mode::Dc;
+                            chroma_angle = None;
+                        }
+                    };
+                    try_cfl(scales);
+                    if scales[0] != 0 && scales[1] != 0 {
+                        if scales[0].abs() <= 2 {
+                            try_cfl([0, scales[1]]);
+                        }
+                        if scales[1].abs() <= 2 {
+                            try_cfl([scales[0], 0]);
+                        }
+                    }
+                }
+            }
+        }
+
+        let sample_max = self.sample_max;
+        for (p, value) in [&selected_u, &selected_v].into_iter().enumerate() {
+            self.reconstruct::<SIDE, COUNT>(p + 1, block, value, chroma, 1, |i| {
+                if alphas == [0; 2] {
+                    if let Some(angle) = chroma_angle {
+                        references[p + 1].predict_angle(i, angle.angle, angle.slope)
+                    } else {
+                        references[p + 1].predict(chroma, i)
+                    }
+                } else {
+                    cfl::predict(references[p + 1].dc, luma_ac[i], alphas[p], sample_max)
+                }
+            });
+        }
+        (
+            (luma, refined_angle.map_or(0, |angle| angle.delta), luma_tx_type),
+            (chroma, chroma_angle.map_or(0, |angle| angle.delta)),
+            alphas,
+            Planes {
+                values: [selected_y, selected_u, selected_v],
+            },
+        )
+    }
+
+    fn quantize_q8<const SIDE: usize, const COUNT: usize>(
+        &self,
+        coefficient: impl Fn(usize) -> i32,
+        plane: usize,
+        extra_rate_q8: i64,
+        tx_type_rate_q8: i64,
+        weights: Option<&[u8]>,
+    ) -> Plane<COUNT> {
+        let chroma = plane != 0;
+        let ac = self.ac[plane];
+        let raw: [i32; COUNT] = std::array::from_fn(&coefficient);
+        let steps: [i32; COUNT] = if let Some(matrix) = weights {
+            std::array::from_fn(|i| {
+                let base = if i == 0 { self.dc[plane] } else { ac };
+                (base * i32::from(matrix[i]) + 16) >> 5
+            })
+        } else {
+            let mut s = [ac; COUNT];
+            s[0] = self.dc[plane];
+            s
+        };
+        let ptype = usize::from(chroma);
+        let lambda_tx = (i64::from(ac) * i64::from(ac) * 11) / 100;
+        let tables = rdoq::tables();
+        let (coefficients, end, cost) = match SIDE {
+            8 => {
+                let raw8: &[i32; 64] = raw.as_slice().try_into().unwrap();
+                let steps8: &[i32; 64] = steps.as_slice().try_into().unwrap();
+                let scan8 = const { diagonal_scan::<8, 64>() };
+                let (c, e, cost) = rdoq::quantize_rdoq::<8, 64, 100>(
+                    raw8,
+                    &scan8,
+                    steps8,
+                    &tables.tx8[self.base_q_ctx],
+                    ptype,
+                    lambda_tx,
+                    extra_rate_q8,
+                    tx_type_rate_q8,
+                );
+                let mut out = [0i32; COUNT];
+                out.copy_from_slice(&c);
+                (out, e, cost)
+            }
+            16 => {
+                let raw16: &[i32; 256] = raw.as_slice().try_into().unwrap();
+                let steps16: &[i32; 256] = steps.as_slice().try_into().unwrap();
+                let scan16 = const { diagonal_scan::<16, 256>() };
+                let (c, e, cost) = rdoq::quantize_rdoq::<16, 256, 324>(
+                    raw16,
+                    &scan16,
+                    steps16,
+                    &tables.tx16[self.base_q_ctx],
+                    ptype,
+                    lambda_tx,
+                    extra_rate_q8,
+                    tx_type_rate_q8,
+                );
+                let mut out = [0i32; COUNT];
+                out.copy_from_slice(&c);
+                (out, e, cost)
+            }
+            32 => {
+                let raw32: &[i32; 1024] = raw.as_slice().try_into().unwrap();
+                let steps32: &[i32; 1024] = steps.as_slice().try_into().unwrap();
+                let scan32 = const { diagonal_scan::<32, 1024>() };
+                let (c, e, cost) = rdoq::quantize_rdoq::<32, 1024, 1156>(
+                    raw32,
+                    &scan32,
+                    steps32,
+                    &tables.tx32[self.base_q_ctx],
+                    ptype,
+                    lambda_tx,
+                    extra_rate_q8,
+                    tx_type_rate_q8,
+                );
+                let mut out = [0i32; COUNT];
+                out.copy_from_slice(&c);
+                (out, e, cost)
+            }
+            _ => unreachable!(),
+        };
+        Plane {
+            coefficients,
+            end,
+            cost,
+        }
+    }
+
+    fn refine_luma_tx_type<const SIDE: usize, const COUNT: usize>(
+        &self,
+        pixels: &[[i32; 3]; COUNT],
+        reference: &References<SIDE>,
+        luma: Mode,
+        refined_angle: Option<angles::IntraAngle>,
+        selected_y: &mut Plane<COUNT>,
+        weights: Option<&[u8]>,
+    ) -> u8 {
+        if !self.use_rdoq || SIDE > 16 || selected_y.end == 0 {
+            return 1;
+        }
+        let tables = rdoq::tables();
+        let mode_idx = luma as usize;
+        let tx_costs = if SIDE == 8 {
+            &tables.tx_type8[mode_idx]
+        } else {
+            &tables.tx_type16[mode_idx]
+        };
+        let pred_rate = match luma {
+            Mode::Dc => 0,
+            Mode::Vertical | Mode::Horizontal | Mode::Smooth => 4,
+            _ => self.diagonal_rate,
+        } + if refined_angle.is_some() {
+            self.prediction.luma_angle_rate.map_or(0, |r| i64::from(r.get()))
+        } else {
+            0
+        };
+        // Adjust DCT_DCT cost from default 384 Q8 bits to exact CDF cost for this luma mode.
+        let lambda_tx = (i64::from(self.ac[0]) * i64::from(self.ac[0]) * 11) / 100;
+        let dct_tx_q8 = i64::from(tx_costs[1]);
+        selected_y.cost += (lambda_tx * (dct_tx_q8 - 384)) >> 8;
+
+        let residual: [i32; COUNT] = std::array::from_fn(|i| {
+            let pred = if let Some(angle) = refined_angle {
+                reference.predict_angle(i, angle.angle, angle.slope)
+            } else {
+                reference.predict(luma, i)
+            };
+            pixels[i][0] - pred
+        });
+        let mut best_tx = 1u8;
+        for tx_type in [2u8, 3, 4] {
+            let axes = tx_type_axes(tx_type);
+            let coeffs = dct::forward_mixed::<SIDE, COUNT>(residual, axes);
+            let cand = self.quantize_with_tx_rate::<SIDE, COUNT>(
+                |i| coeffs[i],
+                0,
+                pred_rate,
+                weights,
+                i64::from(tx_costs[usize::from(tx_type)]),
+            );
+            if cand.cost < selected_y.cost {
+                *selected_y = cand;
+                best_tx = tx_type;
+            }
+        }
+        best_tx
+    }
+
     fn reconstruct<const SIDE: usize, const COUNT: usize>(
         &mut self,
         plane: usize,
         block: &Block<'_>,
         value: &Plane<COUNT>,
         mode: Mode,
+        luma_tx_type: u8,
         predict: impl Fn(usize) -> i32,
     ) {
-        self.reconstruct_at::<SIDE, COUNT, false>(plane, [block.x, block.y], value, mode, predict);
+        self.reconstruct_at::<SIDE, COUNT, false>(
+            plane,
+            [block.x, block.y],
+            value,
+            mode,
+            luma_tx_type,
+            predict,
+        );
     }
 
     fn reconstruct_at<const SIDE: usize, const COUNT: usize, const DECODE: bool>(
@@ -1272,12 +2204,17 @@ impl QuantizedTile {
         [x, y]: [usize; 2],
         value: &Plane<COUNT>,
         mode: Mode,
+        luma_tx_type: u8,
         predict: impl Fn(usize) -> i32,
     ) {
         let ac = self.ac[plane];
         let weights = self.matrix_weights::<SIDE>(plane);
-        let mixed = if plane != 0 && SIDE <= 16 {
-            chroma_adst(mode)
+        let mixed = if SIDE <= 16 {
+            if plane != 0 {
+                chroma_adst(mode)
+            } else {
+                tx_type_axes(luma_tx_type)
+            }
         } else {
             [false; 2]
         };
@@ -1378,7 +2315,7 @@ impl QuantizedTile {
             Mode::Dc => {
                 let scale = if SIDE == 32 { 4 } else { 8 };
                 let prediction = (reference.dc - self.center) * SIDE as i32 * scale;
-                if weights.is_none() {
+                if !self.use_rdoq && weights.is_none() {
                     if let Some(dc) =
                         self.quantize_dc_only::<SIDE, COUNT>(source, prediction, plane)
                     {
@@ -1449,11 +2386,102 @@ impl QuantizedTile {
         &self,
         coefficient: impl Fn(usize) -> i32,
         plane: usize,
+        rate: i64,
+        weights: Option<&[u8]>,
+    ) -> Plane<COUNT> {
+        let tx_type_rate_q8 = if plane == 0 && SIDE <= 16 { 384 } else { 0 };
+        self.quantize_with_tx_rate::<SIDE, COUNT>(coefficient, plane, rate, weights, tx_type_rate_q8)
+    }
+
+    fn quantize_with_tx_rate<const SIDE: usize, const COUNT: usize>(
+        &self,
+        coefficient: impl Fn(usize) -> i32,
+        plane: usize,
         mut rate: i64,
         weights: Option<&[u8]>,
+        tx_type_rate_q8: i64,
     ) -> Plane<COUNT> {
         let chroma = plane != 0;
         let ac = self.ac[plane];
+        if self.use_rdoq {
+            let raw: [i32; COUNT] = std::array::from_fn(&coefficient);
+            let steps: [i32; COUNT] = if let Some(matrix) = weights {
+                std::array::from_fn(|i| {
+                    let base = if i == 0 { self.dc[plane] } else { ac };
+                    (base * i32::from(matrix[i]) + 16) >> 5
+                })
+            } else {
+                let mut s = [ac; COUNT];
+                s[0] = self.dc[plane];
+                s
+            };
+            let ptype = usize::from(chroma);
+            let lambda_tx = (i64::from(ac) * i64::from(ac) * 11) / 100;
+            let extra_rate_q8 = rate * 256;
+            let tables = rdoq::tables();
+            let (coefficients, end, cost) = match SIDE {
+                8 => {
+                    let raw8: &[i32; 64] = raw.as_slice().try_into().unwrap();
+                    let steps8: &[i32; 64] = steps.as_slice().try_into().unwrap();
+                    let scan8 = const { diagonal_scan::<8, 64>() };
+                    let (c, e, cost) = rdoq::quantize_rdoq::<8, 64, 100>(
+                        raw8,
+                        &scan8,
+                        steps8,
+                        &tables.tx8[self.base_q_ctx],
+                        ptype,
+                        lambda_tx,
+                        extra_rate_q8,
+                        tx_type_rate_q8,
+                    );
+                    let mut out = [0i32; COUNT];
+                    out.copy_from_slice(&c);
+                    (out, e, cost)
+                }
+                16 => {
+                    let raw16: &[i32; 256] = raw.as_slice().try_into().unwrap();
+                    let steps16: &[i32; 256] = steps.as_slice().try_into().unwrap();
+                    let scan16 = const { diagonal_scan::<16, 256>() };
+                    let (c, e, cost) = rdoq::quantize_rdoq::<16, 256, 324>(
+                        raw16,
+                        &scan16,
+                        steps16,
+                        &tables.tx16[self.base_q_ctx],
+                        ptype,
+                        lambda_tx,
+                        extra_rate_q8,
+                        tx_type_rate_q8,
+                    );
+                    let mut out = [0i32; COUNT];
+                    out.copy_from_slice(&c);
+                    (out, e, cost)
+                }
+                32 => {
+                    let raw32: &[i32; 1024] = raw.as_slice().try_into().unwrap();
+                    let steps32: &[i32; 1024] = steps.as_slice().try_into().unwrap();
+                    let scan32 = const { diagonal_scan::<32, 1024>() };
+                    let (c, e, cost) = rdoq::quantize_rdoq::<32, 1024, 1156>(
+                        raw32,
+                        &scan32,
+                        steps32,
+                        &tables.tx32[self.base_q_ctx],
+                        ptype,
+                        lambda_tx,
+                        extra_rate_q8,
+                        tx_type_rate_q8,
+                    );
+                    let mut out = [0i32; COUNT];
+                    out.copy_from_slice(&c);
+                    (out, e, cost)
+                }
+                _ => unreachable!(),
+            };
+            return Plane {
+                coefficients,
+                end,
+                cost,
+            };
+        }
         let rate_weight = coefficient_rate_weight(ac);
         let level_weight = rate_weight
             * i64::from(self.residual.coefficient_level_strength[usize::from(chroma)])
@@ -1613,6 +2641,45 @@ impl QuantizedTile {
         } else {
             [0; SIDE]
         };
+        let lx = x % 64;
+        let ly = y % 64;
+        let has_tr = y != 0
+            && x + SIDE < self.mi_width
+            && (ly == 0 || (lx + SIDE < 64 && (ly ^ (ly - 1)) >= (lx ^ (lx + SIDE))));
+        let top_right: [i32; SIDE] = if y == 0 {
+            [0; SIDE]
+        } else if has_tr {
+            let max_x = self.mi_width - 1;
+            std::array::from_fn(|i| {
+                let px = (x + SIDE + i).min(max_x);
+                if ly == 0 && px >= self.sb_x + 64 {
+                    if let Some(tr) = &self.top_right_border {
+                        i32::from(tr[px - (self.sb_x + 64)][plane])
+                    } else {
+                        self.pixels.get_xy(stride, px, y - 1, plane)
+                    }
+                } else {
+                    self.pixels.get_xy(stride, px, y - 1, plane)
+                }
+            })
+        } else {
+            [top[SIDE - 1]; SIDE]
+        };
+        let has_bl = x != 0
+            && y + SIDE < self.mi_height
+            && ly + SIDE < 64
+            && (lx == 0 || (ly ^ (ly + SIDE)) < (lx & lx.wrapping_neg()));
+        let bottom_left: [i32; SIDE] = if x == 0 {
+            [0; SIDE]
+        } else if has_bl {
+            let max_y = self.mi_height - 1;
+            std::array::from_fn(|i| {
+                let py = (y + SIDE + i).min(max_y);
+                self.pixels.get_xy(stride, x - 1, py, plane)
+            })
+        } else {
+            [left[SIDE - 1]; SIDE]
+        };
         let count = SIDE as i32 * (i32::from(x != 0) + i32::from(y != 0));
         let dc = if count == 0 {
             self.center
@@ -1626,7 +2693,9 @@ impl QuantizedTile {
         };
         References {
             top,
+            top_right,
             left,
+            bottom_left,
             corner,
             dc,
         }
@@ -1650,6 +2719,7 @@ impl QuantizedTile {
                 contexts,
                 &mut self.dc_sign,
                 Some(&mut self.intra_transform8[luma]),
+                quantized.luma_tx_type,
                 mono,
             ),
             Transforms::Tx16(planes) => self.tx16.write::<16, 256, 324>(
@@ -1658,6 +2728,7 @@ impl QuantizedTile {
                 contexts,
                 &mut self.dc_sign,
                 Some(&mut self.intra_transform16[luma]),
+                quantized.luma_tx_type,
                 mono,
             ),
             Transforms::Tx32(planes) => self.tx32.write::<32, 1024, 1156>(
@@ -1666,6 +2737,7 @@ impl QuantizedTile {
                 contexts,
                 &mut self.dc_sign,
                 None,
+                1,
                 mono,
             ),
         };
@@ -1729,6 +2801,9 @@ fn chroma_shortlist<const SIDE: usize, const COUNT: usize>(
         available[0],
         available[1],
         available[2],
+        (Mode::D45, available[0].1),
+        (Mode::D67, available[0].1),
+        (Mode::D203, available[1].1),
         (Mode::Smooth, interior),
         (Mode::SmoothVertical, interior),
         (Mode::SmoothHorizontal, interior),
@@ -1770,7 +2845,9 @@ fn chroma_shortlist<const SIDE: usize, const COUNT: usize>(
         for (angle, error) in angles::chroma_shortlist(
             pixels,
             [&references[1].top, &references[2].top],
+            [&references[1].top_right, &references[2].top_right],
             [&references[1].left, &references[2].left],
+            [&references[1].bottom_left, &references[2].bottom_left],
             [references[1].corner, references[2].corner],
             best[1],
         )
@@ -1793,11 +2870,22 @@ fn coefficient_rate_weight(ac_step: i32) -> i64 {
     i64::from(ac_step).pow(2) / 8
 }
 
+fn tx_type_axes(tx_type: u8) -> [bool; 2] {
+    // AV1 TX_SET_INTRA_2: 1 = DCT_DCT, 2 = ADST_ADST, 3 = ADST_DCT (vert ADST), 4 = DCT_ADST (horiz ADST).
+    // First flag is horizontal ADST, second flag is vertical ADST.
+    match tx_type {
+        2 => [true, true],
+        3 => [false, true],
+        4 => [true, false],
+        _ => [false, false],
+    }
+}
+
 fn chroma_adst(mode: Mode) -> [bool; 2] {
     // The first flag is the horizontal transform, applied to each row.
     match mode {
-        Mode::Vertical | Mode::D113 | Mode::SmoothVertical => [false, true],
-        Mode::Horizontal | Mode::D157 | Mode::SmoothHorizontal => [true, false],
+        Mode::Vertical | Mode::D113 | Mode::D67 | Mode::SmoothVertical => [false, true],
+        Mode::Horizontal | Mode::D157 | Mode::D203 | Mode::SmoothHorizontal => [true, false],
         Mode::Paeth | Mode::D135 | Mode::Smooth => [true, true],
         _ => [false; 2],
     }
@@ -1811,6 +2899,7 @@ impl<const EOB: usize, const EXTRA: usize> TransformCdfs<EOB, EXTRA> {
         contexts: [CoefficientContext; 3],
         dc_sign: &mut [[[u16; 3]; 3]; 2],
         mut intra_transform: Option<&mut [u16; 6]>,
+        luma_tx_type: u8,
         mono: bool,
     ) -> [Neighbor; 3] {
         let scan = const { diagonal_scan::<SIDE, COUNT>() };
@@ -1829,7 +2918,7 @@ impl<const EOB: usize, const EXTRA: usize> TransformCdfs<EOB, EXTRA> {
             }
             if i == 0 {
                 if let Some(cdf) = intra_transform.take() {
-                    writer.symbol(1, cdf); // DCT_DCT in the reduced intra transform set.
+                    writer.symbol(usize::from(luma_tx_type), cdf);
                 }
             }
             state[i] = self.coefficients.write::<SIDE, COUNT, PADDED>(
@@ -1919,8 +3008,9 @@ mod tests {
             for qindex in [1, 120, 121, 255] {
                 let mut tile = QuantizedTile::new(32, 32, qindex, format, Search::Baseline);
                 tile.photo = Some(PhotoOptions {
+                    adaptive_quantization: 0,
                     coefficient_pruning: 80,
-                    ..PhotoOptions::default()
+                    fine_partitions: false,
                 });
                 for plane in 0..3 {
                     check::<8, 64>(&tile, plane);

@@ -26,6 +26,7 @@ pub(crate) fn decode(
                 primaries,
                 false,
                 false,
+                false,
             )
     {
         return Err(DecodeError::Unsupported);
@@ -36,7 +37,7 @@ pub(crate) fn decode(
         0,
         false,
         None,
-        LoopFilters::new(0, None),
+        &LoopFilters::new(0, None),
         Search::Baseline,
         false,
     );
@@ -95,6 +96,7 @@ pub(crate) fn decode_mono(
                 ColorPrimaries::Bt709,
                 false,
                 false,
+                false,
             )
     {
         return Err(DecodeError::Unsupported);
@@ -105,7 +107,7 @@ pub(crate) fn decode_mono(
         0,
         false,
         None,
-        LoopFilters::new(0, None),
+        &LoopFilters::new(0, None),
         Search::Baseline,
         true,
     );
@@ -185,9 +187,9 @@ struct Tile<'a> {
     residual: ResidualCoder,
     partitions: PartitionReader,
     skip: [[u16; 3]; 3],
-    luma: [[[u16; 14]; 4]; 4],
+    luma: [[[u16; 14]; 5]; 5],
     chroma: [[u16; 14]; 3],
-    angle: [[u16; 8]; 5],
+    angle: [[u16; 8]; 8],
 }
 
 impl<'a> Tile<'a> {

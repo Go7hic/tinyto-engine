@@ -583,7 +583,7 @@ mod tests {
             .fold(0xcbf29ce484222325u64, |value, &sample| {
                 (value ^ u64::from(sample)).wrapping_mul(0x100000001b3)
             });
-        assert_eq!(checksum, 0xd2d2_47af_c504_fe41);
+        assert_eq!(checksum, 0xddb5_02c3_3689_d08e);
         assert_eq!(
             decode_yuv(&file[..file.len() - 1]),
             Err(DecodeError::Container)
@@ -1076,6 +1076,117 @@ mod tests {
             None,
             true,
         );
+
+        // Case 5 & 6: Bit-exact 10-bit YUV parity vs libdav1d on odd-edge (33x27)
+        // and multi-stripe Wiener loop-restored (160x140) photo frames.
+        let verify_yuv10_exact = |name: &str, avif: &[u8], w: u32, h: u32, expect_lr: bool| {
+            let path = dir.join(format!("{name}.avif"));
+            std::fs::write(&path, avif).unwrap();
+            let decoded = decode_yuv(avif).unwrap();
+            assert_eq!((decoded.width, decoded.height, decoded.bit_depth()), (w, h, 10));
+            if expect_lr {
+                let (primary, _) = parse_avif(avif).unwrap();
+                let (settings, _) = primary.read().unwrap();
+                assert!(settings.restoration, "{name}: expected Wiener restoration enabled");
+            }
+            let out = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-i",
+                    path.to_str().unwrap(),
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "yuv444p10le",
+                    "-",
+                ])
+                .output()
+                .expect("ffmpeg failed to run");
+            assert!(
+                out.status.success(),
+                "{name}: ffmpeg yuv444p10le decode failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let n = (w * h) as usize;
+            assert_eq!(out.stdout.len(), n * 3 * 2, "{name}: raw yuv10 byte count");
+            let mut max_diff = 0i32;
+            for p in 0..3 {
+                for i in 0..n {
+                    let off = (p * n + i) * 2;
+                    let ff = u16::from_le_bytes([out.stdout[off], out.stdout[off + 1]]);
+                    let nat = decoded.samples[i][p];
+                    max_diff = max_diff.max((i32::from(ff) - i32::from(nat)).abs());
+                }
+            }
+            assert_eq!(max_diff, 0, "{name}: native vs libdav1d yuv10 max diff {max_diff} != 0");
+            eprintln!("VERIFIED {name}: {w}x{h}, {} bytes, bit-exact yuv444p10le parity OK", avif.len());
+        };
+
+        let mut odd_rgba = Vec::new();
+        for y in 0..27u32 {
+            for x in 0..33u32 {
+                odd_rgba.extend([
+                    (x * 29 + y * 11 + x / 8 * 67) as u8,
+                    (x * 7 + y * 31 + y / 8 * 59) as u8,
+                    (x * 3 + y * 13 + (x + y) / 8 * 71) as u8,
+                    255,
+                ]);
+            }
+        }
+        let odd_avif = encode_still_lossy_photo_with_coding(
+            &odd_rgba,
+            33,
+            27,
+            NonZeroU8::new(91).unwrap(),
+            PhotoCoding {
+                quantization: PhotoOptions {
+                    adaptive_quantization: 12,
+                    coefficient_pruning: 35,
+                    fine_partitions: true,
+                },
+                color: PhotoColor::Bt709Ten,
+                partition_search: true,
+            },
+        )
+        .unwrap();
+        verify_yuv10_exact("odd_33x27_ten_bit", &odd_avif, 33, 27, false);
+
+        let (w3, h3) = (160u32, 140u32);
+        let mut wiener_rgba = vec![255u8; (w3 * h3 * 4) as usize];
+        for y in 0..h3 {
+            for x in 0..w3 {
+                let i = ((y * w3 + x) * 4) as usize;
+                let fx = x as f32;
+                let fy = y as f32;
+                wiener_rgba[i] = (128.0
+                    + 90.0 * (fx * 0.27 + fy * 0.19).sin()
+                    + 30.0 * (fx * 0.71 - fy * 0.53).cos())
+                .clamp(0.0, 255.0) as u8;
+                wiener_rgba[i + 1] = (128.0
+                    + 80.0 * (fx * 0.13 - fy * 0.31).sin()
+                    + 40.0 * (fx * 0.43 + fy * 0.61).cos())
+                .clamp(0.0, 255.0) as u8;
+                wiener_rgba[i + 2] = (128.0
+                    + 85.0 * (fx * 0.37 + fy * 0.11).cos()
+                    + 35.0 * (fx * 0.59 - fy * 0.23).sin())
+                .clamp(0.0, 255.0) as u8;
+            }
+        }
+        let wiener_avif = encode_still_rgba_lossy_photo(
+            &wiener_rgba,
+            [w3, h3],
+            NonZeroU8::new(130).unwrap(),
+            None,
+            ColorPrimaries::Bt709,
+            PhotoSearchOptions::default(),
+            PhotoBlockOptions::default(),
+            PhotoResidualOptions::default(),
+            PhotoPlaneQuantizerOptions::default(),
+        )
+        .unwrap();
+        verify_yuv10_exact("wiener_160x140_ten_bit", &wiener_avif, w3, h3, true);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

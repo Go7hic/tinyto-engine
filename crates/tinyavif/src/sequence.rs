@@ -8,6 +8,7 @@ pub(super) struct Settings {
     pub configuration: [u8; 4],
     pub color: Option<Color>,
     pub cdef: bool,
+    pub restoration: bool,
     pub separate_uv: bool,
     pub monochrome: bool,
     pub full_range: bool,
@@ -67,7 +68,7 @@ pub(super) fn read(sequence: &[u8], frame: &[u8]) -> Result<Settings, WriteError
     }
     let superres = bits.flag()?;
     let cdef = bits.flag()?;
-    bits.flag()?; // Loop restoration.
+    let restoration = bits.flag()?;
 
     let high_depth = bits.flag()?;
     let twelve = profile == 2 && high_depth && bits.flag()?;
@@ -166,6 +167,7 @@ pub(super) fn read(sequence: &[u8], frame: &[u8]) -> Result<Settings, WriteError
             full_range,
         }),
         cdef,
+        restoration,
         separate_uv,
         monochrome,
         full_range,

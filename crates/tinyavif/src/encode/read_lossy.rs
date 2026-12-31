@@ -1,6 +1,6 @@
 //! Intra-only 4:4:4 and monochrome readback for the native still encoder (single and multi-tile).
 
-mod filters;
+pub(super) mod filters;
 
 use super::{
     aq, frame_header, probability, quant::QuantizedTile, range::RangeReader, read_lossless,
@@ -12,7 +12,7 @@ use crate::{
     sequence::{Bits, Settings},
     DecodeError, WriteError,
 };
-use filters::{Cdef, Filters};
+use filters::{Cdef, Filters, LrCoder, RestorationPlan};
 
 pub(crate) fn decode(
     settings: &Settings,
@@ -75,19 +75,20 @@ fn decode_with_format(
                 format,
                 primaries,
                 settings.cdef,
+                settings.restoration,
                 settings.separate_uv,
             )
     {
         return Err(DecodeError::Unsupported);
     }
-    if !mono && depth == 8 && !settings.cdef && !settings.separate_uv {
+    if !mono && depth == 8 && !settings.cdef && !settings.restoration && !settings.separate_uv {
         let grid = TileGrid::for_frame(width, height);
         let palette = frame_header(
             grid,
             0,
             false,
             None,
-            LoopFilters::new(0, None),
+            &LoopFilters::new(0, None),
             Search::Baseline,
             false,
         );
@@ -96,7 +97,7 @@ fn decode_with_format(
         }
     }
 
-    let (header, grid, tile_size_bytes, body) = Header::read(settings, frame, sb_cols, sb_rows)
+    let (mut header, grid, tile_size_bytes, body) = Header::read(settings, frame, sb_cols, sb_rows)
         .map_err(|error| {
             if error == WriteError::Sample {
                 DecodeError::Bitstream
@@ -111,8 +112,12 @@ fn decode_with_format(
     ];
     let (mut pixels, blocks) = if grid.num_tiles() == 1 {
         let tile = Tile::new(width, height, format, &header, tiles[0]).read_tile()?;
+        header.filters.restoration = tile.restoration;
         (tile.pixels, tile.blocks)
     } else {
+        if header.restoration_cfg.is_some() {
+            return Err(DecodeError::Unsupported);
+        }
         let mut full_pixels = Vec::new();
         full_pixels
             .try_reserve_exact(padded[0] * padded[1])
@@ -163,6 +168,12 @@ fn decode_with_format(
     Ok(pixels)
 }
 
+#[derive(Clone, Copy)]
+struct LrHeaderConfig {
+    unit_size: usize,
+    enabled: [bool; 3],
+}
+
 struct Header {
     qindex: u8,
     quantizers: ChromaQuantizers,
@@ -170,6 +181,7 @@ struct Header {
     segments: Option<SegmentReader>,
     delta: Option<aq::DeltaReader>,
     filters: Filters,
+    restoration_cfg: Option<LrHeaderConfig>,
 }
 
 impl Header {
@@ -277,6 +289,32 @@ impl Header {
         } else {
             None
         };
+        let restoration_cfg = if settings.restoration {
+            let planes = if mono { 1 } else { 3 };
+            let mut enabled = [false; 3];
+            for p in 0..planes {
+                match bits.get(2)? {
+                    0 => enabled[p] = false,
+                    2 => enabled[p] = true,
+                    _ => return Err(WriteError::UnsupportedSequence),
+                }
+            }
+            if enabled[0] || enabled[1] || enabled[2] {
+                let shift = if bits.flag()? {
+                    1 + usize::from(bits.flag()?)
+                } else {
+                    0
+                };
+                Some(LrHeaderConfig {
+                    unit_size: 64usize << shift,
+                    enabled,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if bits.get(2)? != 1 {
             return Err(WriteError::UnsupportedSequence);
         }
@@ -291,7 +329,9 @@ impl Header {
                     levels: [y_vertical, y_horizontal, u, v],
                     sharpness,
                     cdef,
+                    restoration: None,
                 },
+                restoration_cfg,
             },
             grid,
             tile_size_bytes,
@@ -312,6 +352,7 @@ struct DecodedTile {
     padded: [usize; 2],
     pixels: Vec<[u16; 3]>,
     blocks: Vec<EncodedBlock>,
+    restoration: Option<RestorationPlan>,
 }
 
 struct Tile<'a> {
@@ -327,9 +368,10 @@ struct Tile<'a> {
     current_qindex: u8,
     partitions: PartitionReader,
     skip: [[u16; 3]; 3],
-    luma: [[[u16; 14]; 4]; 4],
-    chroma: [[u16; 15]; 7],
-    angle: [[u16; 8]; 5],
+    luma: [[[u16; 14]; 5]; 5],
+    chroma: [[u16; 15]; 13],
+    angle: [[u16; 8]; 8],
+    restoration: Option<LrCoder>,
 }
 
 impl<'a> Tile<'a> {
@@ -354,6 +396,8 @@ impl<'a> Tile<'a> {
             reconstruction: Box::new(QuantizedTile::for_readback(
                 padded[0],
                 padded[1],
+                width,
+                height,
                 header.qindex,
                 format,
                 header.quantizers,
@@ -367,14 +411,23 @@ impl<'a> Tile<'a> {
             luma: probability::LUMA,
             chroma: probability::CHROMA_WITH_CFL,
             angle: probability::ANGLE,
+            restoration: header.restoration_cfg.map(|cfg| {
+                LrCoder::new(
+                    RestorationPlan::empty(width, height, cfg.unit_size, cfg.enabled),
+                    format.monochrome(),
+                )
+            }),
         }
     }
 
     fn read_tile(mut self) -> Result<DecodedTile, DecodeError> {
-        for y in (0..self.height).step_by(SUPERBLOCK) {
-            for x in (0..self.width).step_by(SUPERBLOCK) {
+        for (sy, y) in (0..self.height).step_by(SUPERBLOCK).enumerate() {
+            for (sx, x) in (0..self.width).step_by(SUPERBLOCK).enumerate() {
                 if !self.reader.has_data() {
                     return Err(DecodeError::Bitstream);
+                }
+                if let Some(lr) = &mut self.restoration {
+                    lr.read_sb(&mut self.reader, sx, sy);
                 }
                 self.partition(x, y, SUPERBLOCK)?;
             }
@@ -386,6 +439,7 @@ impl<'a> Tile<'a> {
             padded: self.padded,
             pixels: self.reconstruction.into_pixels()?,
             blocks: self.blocks,
+            restoration: self.restoration.map(|lr| lr.plan),
         })
     }
 
@@ -514,9 +568,12 @@ impl<'a> Tile<'a> {
             0 => Mode::Dc,
             1 if y != 0 => Mode::Vertical,
             2 if x != 0 => Mode::Horizontal,
+            3 if y != 0 => Mode::D45,
             4 if both => Mode::D135,
             5 if both => Mode::D113,
             6 if both => Mode::D157,
+            7 if x != 0 => Mode::D203,
+            8 if y != 0 => Mode::D67,
             9 if both => Mode::Smooth,
             10 if both => Mode::SmoothVertical,
             11 if both => Mode::SmoothHorizontal,
@@ -526,8 +583,17 @@ impl<'a> Tile<'a> {
         let angle = mode.angle_context().map_or(0, |context| {
             self.reader.symbol(&mut self.angle[context]) as i8 - 3
         });
-        if angle != 0 && !both {
-            return Err(DecodeError::Unsupported);
+        if angle != 0 {
+            let valid = match mode {
+                Mode::D45 | Mode::D67 => y != 0,
+                Mode::D203 => x != 0,
+                Mode::Vertical if angle < 0 => y != 0,
+                Mode::Horizontal if angle > 0 => x != 0,
+                _ => both,
+            };
+            if !valid {
+                return Err(DecodeError::Unsupported);
+            }
         }
         Ok((mode, angle))
     }
