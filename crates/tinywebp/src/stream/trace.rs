@@ -442,7 +442,7 @@ fn trace(
                         *dst_cost = cost;
                         *dst_step = step;
                     }
-                    step += STEP_INC;
+                    step = step.wrapping_add(STEP_INC);
                 }
             };
         let (chain_code, chain_cost) = if chain_length > 0 && chain_distance != 0 {
@@ -829,8 +829,8 @@ pub(super) fn refine(
     let mut best = initial;
     let mut last = None::<ImageStream>;
     // Iterative full-cost DP rounds: price symbols from previous pass, regroup,
-    // optimize color cache, and blend exact Huffman lengths on the final round.
-    for round in 0..3 {
+    // optimize color cache, and blend exact Huffman lengths on the final rounds.
+    for round in 0..4 {
         let source = last.as_ref().unwrap_or(&best);
         let (tokens, cache) = trace(
             pixels,
@@ -860,6 +860,8 @@ pub(super) fn refine(
         if stream.byte_len() < best.byte_len() {
             best = stream;
             last = None;
+        } else if round >= 2 {
+            break;
         } else {
             last = Some(stream);
         }

@@ -208,11 +208,20 @@ impl Rate {
             if total == 0 {
                 return initial[i];
             }
-            let estimate = (((u64::from(zero) << 8) + u64::from(total) / 2) / u64::from(total))
+            let base = (((u64::from(zero) << 8) + u64::from(total) / 2) / u64::from(total))
                 .clamp(1, 255) as u8;
             let cost = |p| zero as f32 * self.bit(p, false) + one as f32 * self.bit(p, true);
+            let mut estimate = base;
+            let mut best_cost = cost(base);
+            for cand in [base.saturating_sub(1).max(1), base.saturating_add(1).min(255)] {
+                let c = cost(cand);
+                if c < best_cost {
+                    best_cost = c;
+                    estimate = cand;
+                }
+            }
             let overhead = 8.0 + self.bit(COEFF_UPDATE[i], true) - self.bit(COEFF_UPDATE[i], false);
-            if cost(estimate) + overhead < cost(initial[i]) {
+            if best_cost + overhead < cost(initial[i]) {
                 estimate
             } else {
                 initial[i]
@@ -281,12 +290,42 @@ impl Rate {
             let fixed_step = step[usize::from(i > 0)] as f32;
             let exact = value.abs() / fixed_step;
             let nearest = exact.round_ties_even().clamp(1.0, 2047.0) as u16;
-            let candidates = [
-                nearest,
-                nearest.saturating_sub(1).max(1),
-                (nearest + 1).min(2047),
-            ];
-            let base_weight = if i == 0 {
+            let mut cands = [0u16; 4];
+            let mut n_cands = 0usize;
+            if exact >= minimum {
+                cands[0] = nearest;
+                n_cands = 1;
+                if nearest > 1 {
+                    cands[n_cands] = nearest - 1;
+                    n_cands += 1;
+                }
+                let boundary = match nearest {
+                    3 => 1,
+                    6 => 4,
+                    8 => 6,
+                    12 => 10,
+                    _ => 0,
+                };
+                if boundary != 0 {
+                    cands[n_cands] = boundary;
+                    n_cands += 1;
+                }
+                if exact > f32::from(nearest) && nearest < 2047 && n_cands < 4 {
+                    cands[n_cands] = nearest + 1;
+                    n_cands += 1;
+                }
+            }
+            let base_weight = if plane == 2 {
+                // Chroma 4:2:0 bilinear upsampling preserves DC at full gain
+                // while attenuating high-frequency chroma AC by ~2.5x in RGB MSE.
+                if i == 0 {
+                    0.46
+                } else if i < 4 {
+                    0.27
+                } else {
+                    0.18
+                }
+            } else if i == 0 {
                 0.36
             } else if i < 4 {
                 0.28
@@ -305,7 +344,6 @@ impl Rate {
             };
             let zero = distortion(0);
             empty += zero;
-            let can_nonzero = exact >= minimum;
             let mut current = [0.0; 4];
             for ctx in 0..3 {
                 let at = offset(plane, i, ctx);
@@ -313,9 +351,9 @@ impl Rate {
                     zero + next[3] + penalty * self.bit(probabilities[at + 1], false),
                     0i16,
                 );
-                if can_nonzero {
+                if n_cands > 0 {
                     let nonzero = penalty * self.bit(probabilities[at + 1], true);
-                    for candidate in candidates {
+                    for &candidate in &cands[..n_cands] {
                         let incoming = usize::from(candidate > 1) + 1;
                         let value_cost = distortion(candidate)
                             + next[incoming]

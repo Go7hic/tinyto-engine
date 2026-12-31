@@ -266,23 +266,19 @@ fn encode_bitstream(
     };
     let finish_with_color = |pred_bits: BitWriter, residuals: &[u32], kind: ImageKind| {
         let bit_bytes = |bits: &BitWriter| (bits.output.len() * 8 + usize::from(bits.bits)) as f64 / 8.0;
-        let (c4, c5) = par_join(
-            || {
-                let (cm, cr) = transform::cross_color(residuals, width, height, 4);
-                let mut cb = pred_bits.clone();
-                write_color_transform(&mut cb, &cm, 4);
-                let est = transform::literal_estimate(&cr, width) + bit_bytes(&cb);
-                (est, cb, cr)
-            },
-            || {
-                let (cm, cr) = transform::cross_color(residuals, width, height, 5);
-                let mut cb = pred_bits.clone();
-                write_color_transform(&mut cb, &cm, 5);
-                let est = transform::literal_estimate(&cr, width) + bit_bytes(&cb);
-                (est, cb, cr)
-            },
-        );
-        let (_, best_cb, best_cr) = if c4.0 < c5.0 { c4 } else { c5 };
+        let eval_cc = |tb: u8| {
+            let (cm, cr) = transform::cross_color(residuals, width, height, tb);
+            let mut cb = pred_bits.clone();
+            write_color_transform(&mut cb, &cm, tb);
+            let est = transform::literal_estimate(&cr, width) + bit_bytes(&cb);
+            (est, cb, cr)
+        };
+        let (c4, (c5, c6)) = par_join(|| eval_cc(4), || par_join(|| eval_cc(5), || eval_cc(6)));
+        let best_cc = [c4, c5, c6]
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
+        let (_, best_cb, best_cr) = best_cc;
         let (plain, colored) = par_join(
             || finish(pred_bits, residuals, width, kind),
             || finish(best_cb, &best_cr, width, kind),
@@ -563,12 +559,12 @@ fn encode_bitstream(
                 residuals,
                 estimate,
             } => {
-                // Evaluate predictor tile sizes 3 (8x8) and 4 (16x16) on SubtractGreen,
-                // plus Predictor+CrossColor directly on raw RGB pixels.
+                // Evaluate predictor tile sizes 3 (8x8), 4 (16x16), and 5 (32x32) on SubtractGreen,
+                // plus Predictor+CrossColor directly on raw RGB pixels (tile sizes 3 and 4).
                 let bit_bytes =
                     |bits: &BitWriter| (bits.output.len() * 8 + usize::from(bits.bits)) as f64 / 8.0;
                 if estimate <= best.byte_len() as f64 * 1.08 {
-                    let ((e3, e4), raw_pred) = par_join(
+                    let ((e3, (e4, e5)), (r3, r4)) = par_join(
                         || {
                             par_join(
                                 || {
@@ -579,33 +575,60 @@ fn encode_bitstream(
                                     (est, h, r)
                                 },
                                 || {
-                                    let (m, r) =
-                                        transform::predict_entropy(&green, width, height, 4, false);
-                                    let h = prediction_header(&m, 4, true);
+                                    par_join(
+                                        || {
+                                            let (m, r) = transform::predict_entropy(
+                                                &green, width, height, 4, false,
+                                            );
+                                            let h = prediction_header(&m, 4, true);
+                                            let est = transform::literal_estimate(&r, width)
+                                                + bit_bytes(&h);
+                                            (est, h, r)
+                                        },
+                                        || {
+                                            let (m, r) = transform::predict_entropy(
+                                                &green, width, height, 5, false,
+                                            );
+                                            let h = prediction_header(&m, 5, true);
+                                            let est = transform::literal_estimate(&r, width)
+                                                + bit_bytes(&h);
+                                            (est, h, r)
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                        || {
+                            par_join(
+                                || {
+                                    let (m, r) = transform::predict_entropy(
+                                        &pixels, width, height, 3, false,
+                                    );
+                                    let h = prediction_header(&m, 3, false);
+                                    let est = transform::literal_estimate(&r, width) + bit_bytes(&h);
+                                    (est, h, r)
+                                },
+                                || {
+                                    let (m, r) = transform::predict_entropy(
+                                        &pixels, width, height, 4, false,
+                                    );
+                                    let h = prediction_header(&m, 4, false);
                                     let est = transform::literal_estimate(&r, width) + bit_bytes(&h);
                                     (est, h, r)
                                 },
                             )
                         },
-                        || {
-                            let (m, r) =
-                                transform::predict_entropy(&pixels, width, height, 4, false);
-                            let h = prediction_header(&m, 4, false);
-                            (h, r)
-                        },
                     );
                     let base_h = prediction_header(&modes, transform::TILE_BITS, true);
                     let base_est = estimate + bit_bytes(&base_h);
-                    let (best_g_h, best_g_r) = if e3.0 <= e4.0 && e3.0 < base_est {
-                        (e3.1, e3.2)
-                    } else if e4.0 < base_est {
-                        (e4.1, e4.2)
-                    } else {
-                        (base_h, residuals)
-                    };
+                    let (_, best_g_h, best_g_r) = [e3, e4, e5, (base_est, base_h, residuals)]
+                        .into_iter()
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .unwrap();
+                    let (_, best_r_h, best_r_r) = if r3.0 < r4.0 { r3 } else { r4 };
                     let (cand_green, cand_raw) = par_join(
                         || finish_with_color(best_g_h, &best_g_r, ImageKind::PhotoResiduals),
-                        || finish_with_color(raw_pred.0, &raw_pred.1, ImageKind::PhotoResiduals),
+                        || finish_with_color(best_r_h, &best_r_r, ImageKind::PhotoResiduals),
                     );
                     consider(&mut best, &mut runner_up, cand_green);
                     consider(&mut best, &mut runner_up, cand_raw);

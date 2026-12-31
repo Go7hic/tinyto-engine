@@ -1195,7 +1195,7 @@ pub(super) fn refine_final(
         kind,
         ImageKind::PhotoResiduals | ImageKind::SmoothResiduals | ImageKind::SmoothRunResiduals
     ) {
-        16
+        24
     } else if pixels.len() <= 160 * 1024 {
         32
     } else {
