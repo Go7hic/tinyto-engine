@@ -40,6 +40,7 @@ pub(super) fn tables(quality: u8) -> [[u8; 64]; 2] {
         .map(|table| table.map(|value| ((u32::from(value) * scale + 50) / 100).clamp(1, 255) as u8))
 }
 
+#[cfg(test)]
 pub(super) fn quantize(block: [f32; 64], table: &[u8; 64]) -> [i16; 64] {
     let transformed = forward(block);
     std::array::from_fn(|i| (transformed[i] / f32::from(table[i])).round() as i16)
