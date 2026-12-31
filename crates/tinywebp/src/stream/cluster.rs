@@ -8,7 +8,7 @@ const ITERATIONS: usize = 10;
 const NEW_SYMBOL_BITS: f32 = 6.0;
 /// Bits charged per neighbor (left, top) with a different group.
 const NEIGHBOR_PENALTY: f32 = 4.0;
-const COLD_TILE_BITS: [u8; 3] = [3, 4, 5];
+const COLD_TILE_BITS: [u8; 4] = [3, 4, 5, 6];
 /// Images at most this large get extra clustering passes.
 pub(super) const SMALL_PIXELS: usize = 512 * 1024;
 
@@ -348,8 +348,14 @@ fn assign_pass<const G: usize>(
         if col != 0 {
             costs[usize::from(labels[index - 1])] -= NEIGHBOR_PENALTY;
         }
+        if col + 1 < columns && index + 1 < tiles.len() {
+            costs[usize::from(labels[index + 1])] -= NEIGHBOR_PENALTY * 0.5;
+        }
         if index >= columns {
             costs[usize::from(labels[index - columns])] -= NEIGHBOR_PENALTY;
+        }
+        if index + columns < tiles.len() {
+            costs[usize::from(labels[index + columns])] -= NEIGHBOR_PENALTY * 0.5;
         }
         let mut best_cost = f32::INFINITY;
         let mut best_group = labels[index];

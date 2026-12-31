@@ -421,6 +421,7 @@ fn predict_entropy_inner<const OPAQUE: bool>(
     match tile_bits {
         3 => predict_entropy_fixed::<OPAQUE, 8, 64>(pixels, width, height),
         4 => predict_entropy_fixed::<OPAQUE, 16, 256>(pixels, width, height),
+        5 => predict_entropy_fixed::<OPAQUE, 32, 1024>(pixels, width, height),
         _ => predict_entropy_dynamic::<OPAQUE>(pixels, width, height, tile_bits),
     }
 }
@@ -441,177 +442,228 @@ fn predict_entropy_fixed<const OPAQUE: bool, const TILE: usize, const AREA: usiz
     let mut counts = [[0u32; 256]; 4];
     let mut prices = [bonus; 4];
     let mut counts_tile = [[0u32; 256]; 4];
-    let mut modes: Vec<u32> = Vec::with_capacity(columns * rows);
+    let mut modes: Vec<u32> = vec![0; columns * rows];
     let mut residuals = vec![0u32; pixels.len()];
-    let mut scratch = [[0u32; AREA]; 14];
+    let mut scratch = vec![[0u32; AREA]; 14];
 
-    for ty in 0..rows {
-        let y0 = ty * TILE;
-        let y1 = (y0 + TILE).min(height);
-        for tx in 0..columns {
-            let x0 = tx * TILE;
-            let x1 = (x0 + TILE).min(width);
-            let p0 = &prices[0];
-            let p1 = &prices[1];
-            let p2 = &prices[2];
-            let p3 = &prices[3];
-            let mut linear = [0f32; 14];
-            let mut size = 0usize;
-
-            for y in y0..y1 {
-                let row_off = y * width;
-                let cur_row = &pixels[row_off..row_off + x1];
-                if y == 0 {
-                    for x in x0..x1 {
-                        let pixel = cur_row[x];
-                        let predictor = if x == 0 { BLACK } else { cur_row[x - 1] };
-                        let residual = subtract(pixel, predictor);
-                        let b = (residual & 0xff) as usize;
-                        let g = ((residual >> 8) & 0xff) as usize;
-                        let r = ((residual >> 16) & 0xff) as usize;
-                        let cost = if OPAQUE {
-                            p0[b] + p1[g] + p2[r]
-                        } else {
-                            p0[b] + p1[g] + p2[r] + p3[(residual >> 24) as usize]
-                        };
-                        for mode in 0..14 {
-                            scratch[mode][size] = residual;
-                            linear[mode] += cost;
-                        }
-                        size += 1;
-                    }
-                } else {
-                    let prev_off = (y - 1) * width;
-                    let mut x_start = x0;
-                    if x0 == 0 {
-                        let residual = subtract(cur_row[0], pixels[prev_off]);
-                        let b = (residual & 0xff) as usize;
-                        let g = ((residual >> 8) & 0xff) as usize;
-                        let r = ((residual >> 16) & 0xff) as usize;
-                        let cost = if OPAQUE {
-                            p0[b] + p1[g] + p2[r]
-                        } else {
-                            p0[b] + p1[g] + p2[r] + p3[(residual >> 24) as usize]
-                        };
-                        for mode in 0..14 {
-                            scratch[mode][size] = residual;
-                            linear[mode] += cost;
-                        }
-                        size += 1;
-                        x_start = 1;
-                    }
-                    if x_start < x1 {
-                        // prev_row has length width + 1 so prev_row[x + 1] at x = width - 1
-                        // wraps cleanly to pixels[y * width], matching the VP8L spec.
-                        let prev_row = &pixels[prev_off..row_off + 1];
-                        let mut left = cur_row[x_start - 1];
-                        let mut corner = prev_row[x_start - 1];
-                        let mut top = prev_row[x_start];
-                        for x in x_start..x1 {
-                            let pixel = cur_row[x];
-                            let top_right = prev_row[x + 1];
-                            let predictions = all_predictions::<OPAQUE>(left, top, corner, top_right);
-                            let slot = size & (AREA - 1);
-                            for mode in 0..14 {
-                                let residual = subtract(pixel, predictions[mode]);
-                                scratch[mode][slot] = residual;
-                                let b = (residual & 0xff) as usize;
-                                let g = ((residual >> 8) & 0xff) as usize;
-                                let r = ((residual >> 16) & 0xff) as usize;
-                                linear[mode] += if OPAQUE {
-                                    p0[b] + p1[g] + p2[r]
-                                } else {
-                                    p0[b] + p1[g] + p2[r] + p3[(residual >> 24) as usize]
-                                };
-                            }
-                            size += 1;
-                            left = pixel;
-                            corner = top;
-                            top = top_right;
-                        }
-                    }
-                }
-            }
-
-            let left_mode = (tx > 0).then(|| (modes[modes.len() - 1] >> 8) as u8);
-            let top_mode = (ty > 0).then(|| (modes[modes.len() - columns] >> 8) as u8);
-            let mut ranked: [(f32, u8); 14] = std::array::from_fn(|mode| {
-                let mode = mode as u8;
-                let mut cost = linear[usize::from(mode)];
-                if left_mode == Some(mode) {
-                    cost -= NEIGHBOR_BONUS;
-                }
-                if top_mode == Some(mode) {
-                    cost -= NEIGHBOR_BONUS;
-                }
-                (cost, mode)
-            });
-            ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            let mut best = (f64::INFINITY, 0u8);
-            for &(_, mode) in &ranked[..RESCORED] {
-                let tile_residuals = &scratch[usize::from(mode)][..size];
-                let mut bonus_sum = 0.0f64;
-                for &residual in tile_residuals {
-                    let [b, g, r, a] = residual.to_le_bytes();
-                    counts_tile[0][usize::from(b)] += 1;
-                    counts_tile[1][usize::from(g)] += 1;
-                    counts_tile[2][usize::from(r)] += 1;
-                    bonus_sum += f64::from(bonus[usize::from(b)])
-                        + f64::from(bonus[usize::from(g)])
-                        + f64::from(bonus[usize::from(r)]);
-                    if !OPAQUE {
-                        counts_tile[3][usize::from(a)] += 1;
-                        bonus_sum += f64::from(bonus[usize::from(a)]);
-                    }
-                }
-                let mut cost = bonus_sum;
-                if left_mode == Some(mode) {
-                    cost -= f64::from(NEIGHBOR_BONUS);
-                }
-                if top_mode == Some(mode) {
-                    cost -= f64::from(NEIGHBOR_BONUS);
-                }
-                // Exact marginal Shannon entropy delta: -sum(slog(G + T) - slog(G)).
-                for &residual in tile_residuals {
-                    let bytes = residual.to_le_bytes();
-                    for channel in 0..channels {
-                        let sym = usize::from(bytes[channel]);
-                        let count = &mut counts_tile[channel][sym];
-                        if *count != 0 {
-                            let g = counts[channel][sym];
-                            cost -= crate::slog_f64(slog, g + *count) - crate::slog_f64(slog, g);
-                            *count = 0;
-                        }
-                    }
-                }
-                if cost < best.0 {
-                    best = (cost, mode);
-                }
-            }
-            let mode = best.1;
-            modes.push(BLACK | (u32::from(mode) << 8));
-            let chosen = &scratch[usize::from(mode)][..size];
-            let tile_w = x1 - x0;
-            let mut offset = 0;
-            for y in y0..y1 {
-                let dst = &mut residuals[y * width + x0..y * width + x1];
-                let src = &chosen[offset..offset + tile_w];
-                dst.copy_from_slice(src);
-                offset += tile_w;
-            }
-            for &residual in chosen {
-                let bytes = residual.to_le_bytes();
-                for channel in 0..channels {
-                    let symbol = usize::from(bytes[channel]);
-                    let count = &mut counts[channel][symbol];
-                    *count += 1;
-                    let c = *count as usize;
-                    let price = if let Some(&v) = neg_log.get(c) {
+    // Pass 1 builds the global residual histogram; Pass 2 re-optimizes every
+    // tile (especially early rows) against the full-image histogram and 4 neighbors.
+    for pass in 0..2 {
+        if pass == 1 {
+            for channel in 0..channels {
+                for sym in 0..256 {
+                    let c = counts[channel][sym] as usize;
+                    let price = if c == 0 {
+                        0.0
+                    } else if let Some(&v) = neg_log.get(c) {
                         v
                     } else {
                         -(c as f32).log2()
                     };
-                    prices[channel][symbol] = price + bonus[symbol];
+                    prices[channel][sym] = price + bonus[sym];
+                }
+            }
+        }
+        for ty in 0..rows {
+            let y0 = ty * TILE;
+            let y1 = (y0 + TILE).min(height);
+            for tx in 0..columns {
+                let x0 = tx * TILE;
+                let x1 = (x0 + TILE).min(width);
+                let tile_idx = ty * columns + tx;
+                if pass == 1 {
+                    for y in y0..y1 {
+                        for &res in &residuals[y * width + x0..y * width + x1] {
+                            let bytes = res.to_le_bytes();
+                            for channel in 0..channels {
+                                let s = usize::from(bytes[channel]);
+                                counts[channel][s] = counts[channel][s].saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                let p0 = &prices[0];
+                let p1 = &prices[1];
+                let p2 = &prices[2];
+                let p3 = &prices[3];
+                let mut linear = [0f32; 14];
+                let mut size = 0usize;
+
+                for y in y0..y1 {
+                    let row_off = y * width;
+                    let cur_row = &pixels[row_off..row_off + x1];
+                    if y == 0 {
+                        for x in x0..x1 {
+                            let pixel = cur_row[x];
+                            let predictor = if x == 0 { BLACK } else { cur_row[x - 1] };
+                            let residual = subtract(pixel, predictor);
+                            let b = (residual & 0xff) as usize;
+                            let g = ((residual >> 8) & 0xff) as usize;
+                            let r = ((residual >> 16) & 0xff) as usize;
+                            let cost = if OPAQUE {
+                                p0[b] + p1[g] + p2[r]
+                            } else {
+                                p0[b] + p1[g] + p2[r] + p3[(residual >> 24) as usize]
+                            };
+                            for mode in 0..14 {
+                                scratch[mode][size] = residual;
+                                linear[mode] += cost;
+                            }
+                            size += 1;
+                        }
+                    } else {
+                        let prev_off = (y - 1) * width;
+                        let mut x_start = x0;
+                        if x0 == 0 {
+                            let residual = subtract(cur_row[0], pixels[prev_off]);
+                            let b = (residual & 0xff) as usize;
+                            let g = ((residual >> 8) & 0xff) as usize;
+                            let r = ((residual >> 16) & 0xff) as usize;
+                            let cost = if OPAQUE {
+                                p0[b] + p1[g] + p2[r]
+                            } else {
+                                p0[b] + p1[g] + p2[r] + p3[(residual >> 24) as usize]
+                            };
+                            for mode in 0..14 {
+                                scratch[mode][size] = residual;
+                                linear[mode] += cost;
+                            }
+                            size += 1;
+                            x_start = 1;
+                        }
+                        if x_start < x1 {
+                            // prev_row has length width + 1 so prev_row[x + 1] at x = width - 1
+                            // wraps cleanly to pixels[y * width], matching the VP8L spec.
+                            let prev_row = &pixels[prev_off..row_off + 1];
+                            let mut left = cur_row[x_start - 1];
+                            let mut corner = prev_row[x_start - 1];
+                            let mut top = prev_row[x_start];
+                            for x in x_start..x1 {
+                                let pixel = cur_row[x];
+                                let top_right = prev_row[x + 1];
+                                let predictions =
+                                    all_predictions::<OPAQUE>(left, top, corner, top_right);
+                                let slot = size & (AREA - 1);
+                                for mode in 0..14 {
+                                    let residual = subtract(pixel, predictions[mode]);
+                                    scratch[mode][slot] = residual;
+                                    let b = (residual & 0xff) as usize;
+                                    let g = ((residual >> 8) & 0xff) as usize;
+                                    let r = ((residual >> 16) & 0xff) as usize;
+                                    linear[mode] += if OPAQUE {
+                                        p0[b] + p1[g] + p2[r]
+                                    } else {
+                                        p0[b] + p1[g] + p2[r] + p3[(residual >> 24) as usize]
+                                    };
+                                }
+                                size += 1;
+                                left = pixel;
+                                corner = top;
+                                top = top_right;
+                            }
+                        }
+                    }
+                }
+
+                let left_mode = (tx > 0).then(|| (modes[tile_idx - 1] >> 8) as u8);
+                let top_mode = (ty > 0).then(|| (modes[tile_idx - columns] >> 8) as u8);
+                let right_mode =
+                    (pass == 1 && tx + 1 < columns).then(|| (modes[tile_idx + 1] >> 8) as u8);
+                let bottom_mode = (pass == 1 && ty + 1 < rows)
+                    .then(|| (modes[tile_idx + columns] >> 8) as u8);
+                let mut ranked: [(f32, u8); 14] = std::array::from_fn(|mode| {
+                    let mode = mode as u8;
+                    let mut cost = linear[usize::from(mode)];
+                    if left_mode == Some(mode) {
+                        cost -= NEIGHBOR_BONUS;
+                    }
+                    if top_mode == Some(mode) {
+                        cost -= NEIGHBOR_BONUS;
+                    }
+                    if right_mode == Some(mode) {
+                        cost -= NEIGHBOR_BONUS * 0.5;
+                    }
+                    if bottom_mode == Some(mode) {
+                        cost -= NEIGHBOR_BONUS * 0.5;
+                    }
+                    (cost, mode)
+                });
+                ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut best = (f64::INFINITY, 0u8);
+                for &(_, mode) in &ranked[..RESCORED] {
+                    let tile_residuals = &scratch[usize::from(mode)][..size];
+                    let mut bonus_sum = 0.0f64;
+                    for &residual in tile_residuals {
+                        let [b, g, r, a] = residual.to_le_bytes();
+                        counts_tile[0][usize::from(b)] += 1;
+                        counts_tile[1][usize::from(g)] += 1;
+                        counts_tile[2][usize::from(r)] += 1;
+                        bonus_sum += f64::from(bonus[usize::from(b)])
+                            + f64::from(bonus[usize::from(g)])
+                            + f64::from(bonus[usize::from(r)]);
+                        if !OPAQUE {
+                            counts_tile[3][usize::from(a)] += 1;
+                            bonus_sum += f64::from(bonus[usize::from(a)]);
+                        }
+                    }
+                    let mut cost = bonus_sum;
+                    if left_mode == Some(mode) {
+                        cost -= f64::from(NEIGHBOR_BONUS);
+                    }
+                    if top_mode == Some(mode) {
+                        cost -= f64::from(NEIGHBOR_BONUS);
+                    }
+                    if right_mode == Some(mode) {
+                        cost -= f64::from(NEIGHBOR_BONUS) * 0.5;
+                    }
+                    if bottom_mode == Some(mode) {
+                        cost -= f64::from(NEIGHBOR_BONUS) * 0.5;
+                    }
+                    // Exact marginal Shannon entropy delta: -sum(slog(G + T) - slog(G)).
+                    for &residual in tile_residuals {
+                        let bytes = residual.to_le_bytes();
+                        for channel in 0..channels {
+                            let sym = usize::from(bytes[channel]);
+                            let count = &mut counts_tile[channel][sym];
+                            if *count != 0 {
+                                let g = counts[channel][sym];
+                                cost -= crate::slog_f64(slog, g + *count)
+                                    - crate::slog_f64(slog, g);
+                                *count = 0;
+                            }
+                        }
+                    }
+                    if cost < best.0 {
+                        best = (cost, mode);
+                    }
+                }
+                let mode = best.1;
+                modes[tile_idx] = BLACK | (u32::from(mode) << 8);
+                let chosen = &scratch[usize::from(mode)][..size];
+                let tile_w = x1 - x0;
+                let mut offset = 0;
+                for y in y0..y1 {
+                    let dst = &mut residuals[y * width + x0..y * width + x1];
+                    let src = &chosen[offset..offset + tile_w];
+                    dst.copy_from_slice(src);
+                    offset += tile_w;
+                }
+                for &residual in chosen {
+                    let bytes = residual.to_le_bytes();
+                    for channel in 0..channels {
+                        let symbol = usize::from(bytes[channel]);
+                        let count = &mut counts[channel][symbol];
+                        *count += 1;
+                        if pass == 0 {
+                            let c = *count as usize;
+                            let price = if let Some(&v) = neg_log.get(c) {
+                                v
+                            } else {
+                                -(c as f32).log2()
+                            };
+                            prices[channel][symbol] = price + bonus[symbol];
+                        }
+                    }
                 }
             }
         }

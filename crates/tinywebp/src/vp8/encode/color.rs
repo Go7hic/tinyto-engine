@@ -6,6 +6,7 @@ pub(super) struct Source {
     pub(super) y: Vec<u8>,
     pub(super) u: Vec<u8>,
     pub(super) v: Vec<u8>,
+    pub(super) rgb: Vec<[u8; 3]>,
     pub(super) alpha: Vec<u8>,
     pub(super) uv_weight: Vec<f32>,
 }
@@ -21,13 +22,15 @@ impl Source {
         let count = width * height;
         let alpha: Vec<_> = rgba.chunks_exact(4).map(|p| p[3]).collect();
         let colors = extend(rgba, &alpha, width, height);
-        let mut y = Vec::with_capacity(count);
+        let mut rgb_src = Vec::with_capacity(count);
+        let mut y_f = Vec::with_capacity(count);
         let mut cb = Vec::with_capacity(count);
         let mut cr = Vec::with_capacity(count);
         for [r, g, b] in colors.map_pixels(rgba) {
-            y.push(clip(
-                16 + ((16829 * r + 33039 * g + 6416 * b + 32768) >> 16),
-            ));
+            rgb_src.push([r as u8, g as u8, b as u8]);
+            y_f.push(
+                (16.0 + (16829 * r + 33039 * g + 6416 * b) as f32 / 65536.0).clamp(0.0, 255.0),
+            );
             cb.push(
                 (128.0 + (-9714 * r - 19071 * g + 28784 * b) as f32 / 65536.0).clamp(0.0, 255.0),
             );
@@ -61,20 +64,36 @@ impl Source {
             }
         }
         if sharp_passes != 0 {
-            refine_chroma(
-                &mut u,
-                &mut v,
-                &cb,
-                &cr,
-                &alpha,
-                width,
-                height,
-                sharp_passes,
-            );
+            if lightness == 0 {
+                refine_rgb_yuv(
+                    &mut y_f,
+                    &mut u,
+                    &mut v,
+                    &rgb_src,
+                    &alpha,
+                    width,
+                    height,
+                    sharp_passes.max(8),
+                );
+            } else {
+                refine_chroma(
+                    &mut u,
+                    &mut v,
+                    &cb,
+                    &cr,
+                    &alpha,
+                    width,
+                    height,
+                    sharp_passes,
+                );
+            }
         }
+        let mut y: Vec<_> = y_f.into_iter().map(|s| clip(s.round() as i32)).collect();
         let u: Vec<_> = u.into_iter().map(|s| clip(s.round() as i32)).collect();
         let v: Vec<_> = v.into_iter().map(|s| clip(s.round() as i32)).collect();
-        if lightness != 0 {
+        if sharp_passes != 0 && lightness == 0 {
+            compensate_luma_for_chroma(&mut y, &u, &v, &rgb_src, width, height);
+        } else if lightness != 0 {
             match_lightness(
                 &mut y,
                 &u,
@@ -91,6 +110,7 @@ impl Source {
             y,
             u,
             v,
+            rgb: rgb_src,
             alpha,
             uv_weight,
         }
@@ -204,6 +224,137 @@ fn refine_chroma(
             u[i] = (u[i] + a / w).clamp(0.0, 255.0);
             v[i] = (v[i] + b / w).clamp(0.0, 255.0);
         }
+    }
+}
+
+/// Joint iterative RGB-domain Sharp-YUV refinement: alternates back-projecting
+/// reconstructed BT.601 RGB errors onto fancy-upsampled (U, V) and adjusting Y.
+#[allow(clippy::too_many_arguments)]
+fn refine_rgb_yuv(
+    y_f: &mut [f32],
+    u: &mut [f32],
+    v: &mut [f32],
+    rgb_src: &[[u8; 3]],
+    alpha: &[u8],
+    width: usize,
+    height: usize,
+    passes: u8,
+) {
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    let mut change = vec![[0.0f32; 3]; cw * ch];
+    let neighbor = |x: usize, extent: usize| {
+        if x % 2 == 0 {
+            (x / 2).saturating_sub(1)
+        } else {
+            (x / 2 + 1).min(extent - 1)
+        }
+    };
+    for _ in 0..passes {
+        change.fill([0.0; 3]);
+        for y in 0..height {
+            let (y0, y1) = (y / 2, neighbor(y, ch));
+            for x in 0..width {
+                let (x0, x1) = (x / 2, neighbor(x, cw));
+                let at = y * width + x;
+                let weights = [
+                    (y0 * cw + x0, 0.5625f32),
+                    (y0 * cw + x1, 0.1875),
+                    (y1 * cw + x0, 0.1875),
+                    (y1 * cw + x1, 0.0625),
+                ];
+                let [u_up, v_up] = weights
+                    .iter()
+                    .fold([0.0, 0.0], |[a, b], &(i, w)| [a + w * u[i], b + w * v[i]]);
+                let yy = 1.164_383_6 * (y_f[at] - 16.0);
+                let uu = u_up - 128.0;
+                let vv = v_up - 128.0;
+                let r_hat = (yy + 1.596_026_8 * vv).clamp(0.0, 255.0);
+                let g_hat = (yy - 0.391_762_3 * uu - 0.812_967_6 * vv).clamp(0.0, 255.0);
+                let b_hat = (yy + 2.017_232_2 * uu).clamp(0.0, 255.0);
+                let [sr, sg, sb] = rgb_src[at].map(f32::from);
+                let dr = sr - r_hat;
+                let dg = sg - g_hat;
+                let db = sb - b_hat;
+                // Update Y with gentle step to cancel common-mode RGB error.
+                let dy = (dr + dg + db) * 0.286_28 * 0.65;
+                y_f[at] = (y_f[at] + dy).clamp(0.0, 255.0);
+                // Re-evaluate residual after Y step for chroma back-projection.
+                let y_shift = 1.164_383_6 * dy;
+                let dr2 = dr - y_shift;
+                let dg2 = dg - y_shift;
+                let db2 = db - y_shift;
+                // Exact least-squares chroma step for BT.601 RGB error.
+                let du = (-0.391_762_3 * dg2 + 2.017_232_2 * db2) * (1.0 / 4.222_703);
+                let dv = (1.596_026_8 * dr2 - 0.812_967_6 * dg2) * (1.0 / 3.208_218);
+                let cost = 0.10 + 0.9 * (f32::from(alpha[at]) / 255.0).powi(2);
+                for (i, w) in weights {
+                    change[i][0] += w * cost * du;
+                    change[i][1] += w * cost * dv;
+                    change[i][2] += w * cost;
+                }
+            }
+        }
+        for (i, [a, b, w]) in change.iter().copied().enumerate() {
+            if w > 0.0 {
+                u[i] = (u[i] + a / w).clamp(0.0, 255.0);
+                v[i] = (v[i] + b / w).clamp(0.0, 255.0);
+            }
+        }
+    }
+}
+
+/// Adjust Y per pixel to minimize reconstructed BT.601 RGB error after 4:2:0
+/// chroma fancy-upsampling, while damping large excursions to preserve luma fidelity.
+fn compensate_luma_for_chroma(
+    y: &mut [u8],
+    u: &[u8],
+    v: &[u8],
+    rgb_src: &[[u8; 3]],
+    width: usize,
+    height: usize,
+) {
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    for (index, (y_slot, &[sr, sg, sb])) in y.iter_mut().zip(rgb_src).enumerate() {
+        let (sr, sg, sb) = (i32::from(sr), i32::from(sg), i32::from(sb));
+        let (cx, nx) = chroma_position(index % width, cw);
+        let (cy, ny) = chroma_position(index / width, ch);
+        let interp = |plane: &[u8]| {
+            let get = |x, y| i32::from(plane[y * cw + x]);
+            (9 * get(cx, cy) + 3 * get(nx, cy) + 3 * get(cx, ny) + get(nx, ny) + 8) >> 4
+        };
+        let u_up = interp(u);
+        let v_up = interp(v);
+        let orig_y = i32::from(*y_slot);
+        let [r0, g0, b0] = rgb(orig_y, u_up, v_up).map(i32::from);
+        let dr = sr - r0;
+        let dg = sg - g0;
+        let db = sb - b0;
+        let sum_d = dr + dg + db;
+        if sum_d.abs() < 4 {
+            continue;
+        }
+        // Exact least-squares delta-Y for RGB MSE (with 1.16438 Y->RGB gain):
+        // dY = (dr + dg + db) / (3 * 1.16438) = (dr + dg + db) * 0.28628.
+        let delta = ((sum_d as f32) * 0.28628).round() as i32;
+        if delta == 0 {
+            continue;
+        }
+        let target_y = (orig_y + delta.clamp(-14, 14)).clamp(0, 255);
+        let mut best_y = orig_y;
+        let mut best_err = dr * dr + dg * dg + db * db;
+        let lo = target_y.saturating_sub(1).max(0);
+        let hi = (target_y + 1).min(255);
+        for cand in lo..=hi {
+            let [rc, gc, bc] = rgb(cand, u_up, v_up).map(i32::from);
+            let err = (sr - rc).pow(2) + (sg - gc).pow(2) + (sb - bc).pow(2);
+            if err < best_err {
+                best_err = err;
+                best_y = cand;
+            }
+        }
+        *y_slot = best_y as u8;
     }
 }
 
