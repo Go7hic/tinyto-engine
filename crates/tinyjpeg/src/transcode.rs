@@ -458,6 +458,328 @@ impl Jpeg<'_> {
         self.recode_scans(&grayscale_scans(split))
     }
 
+    /// Encode this progressive JPEG by searching optimal per-component scan scripts
+    /// (spectral selection + successive approximation + chroma Huffman table sharing).
+    /// Unique individual scans are encoded once in parallel and composed into candidate
+    /// scripts for both faster execution and broader scan-script coverage.
+    pub(super) fn encode_optimal_progressive(&self) -> Option<Vec<u8>> {
+        if !self.is_progressive() || self.components.is_empty() || self.components.len() > 3 {
+            return None;
+        }
+        let n_comp = self.components.len();
+        let make_sel = |c: usize| {
+            let slot = usize::from(c != 0);
+            Selector {
+                component: c,
+                dc: slot,
+                ac: 4 + slot,
+            }
+        };
+        let ac_scan = |c: usize, first: usize, last: usize, high: u8, low: u8| Scan {
+            selectors: vec![make_sel(c)],
+            first,
+            last,
+            high,
+            low,
+        };
+
+        type Key = (usize, usize, u8, u8);
+
+        // Encode all unique AC scan keys for component `c` once in parallel, then pick
+        // the script with minimum exact byte sum (and check luma refinement table reuse).
+        let select_best_ac = |c: usize, scripts: &[Vec<Key>]| -> Option<(Vec<Key>, Vec<u8>)> {
+            let mut unique: Vec<Key> = Vec::new();
+            for script in scripts {
+                for &k in script {
+                    if !unique.contains(&k) {
+                        unique.push(k);
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let encoded: Option<Vec<Vec<u8>>> = unique
+                .par_iter()
+                .map(|&(first, last, high, low)| {
+                    let scan = ac_scan(c, first, last, high, low);
+                    let mut buf = Vec::new();
+                    let mut events = Vec::new();
+                    self.write_scan(&scan, &mut buf, &mut events, None, None, None)?;
+                    Some(buf)
+                })
+                .collect();
+            #[cfg(target_arch = "wasm32")]
+            let encoded: Option<Vec<Vec<u8>>> = unique
+                .iter()
+                .map(|&(first, last, high, low)| {
+                    let scan = ac_scan(c, first, last, high, low);
+                    let mut buf = Vec::new();
+                    let mut events = Vec::new();
+                    self.write_scan(&scan, &mut buf, &mut events, None, None, None)?;
+                    Some(buf)
+                })
+                .collect();
+            let encoded = encoded?;
+            let pos = |k: Key| unique.iter().position(|&u| u == k).unwrap();
+
+            let best_script = scripts
+                .iter()
+                .min_by_key(|script| script.iter().map(|&k| encoded[pos(k)].len()).sum::<usize>())?;
+
+            let mut bytes = Vec::new();
+            for &k in best_script {
+                bytes.extend_from_slice(&encoded[pos(k)]);
+            }
+
+            // If luma has >= 2 refinement passes, check whether reusing the previous
+            // refinement DHT saves additional bytes.
+            if c == 0 && best_script.iter().filter(|k| k.2 != 0).count() >= 2 {
+                let mut reused = Vec::with_capacity(bytes.len());
+                let mut events = Vec::new();
+                let mut luma = None;
+                let mut ok = true;
+                for &(first, last, high, low) in best_script {
+                    let scan = ac_scan(0, first, last, high, low);
+                    if self
+                        .write_scan(&scan, &mut reused, &mut events, None, None, Some(&mut luma))
+                        .is_none()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && reused.len() < bytes.len() {
+                    bytes = reused;
+                }
+            }
+            Some((best_script.clone(), bytes))
+        };
+
+        // 1. DC scan candidates: separate per-component (Al=0), separate (Al=1->0), interleaved.
+        let encode_dc = |scans: &[Scan]| -> Option<Vec<u8>> {
+            let mut buf = Vec::new();
+            let mut events = Vec::new();
+            for scan in scans {
+                self.write_scan(scan, &mut buf, &mut events, None, None, None)?;
+            }
+            Some(buf)
+        };
+        let sep_dc: Vec<Scan> = (0..n_comp)
+            .map(|c| Scan {
+                selectors: vec![make_sel(c)],
+                first: 0,
+                last: 0,
+                high: 0,
+                low: 0,
+            })
+            .collect();
+        let mut dc_candidates: Vec<Vec<Scan>> = vec![sep_dc];
+        let max_dc = self
+            .components
+            .iter()
+            .flat_map(|c| c.blocks().map(|b| b[0].unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        if max_dc >= 4 {
+            let mut sa_dc = Vec::with_capacity(n_comp * 2);
+            for c in 0..n_comp {
+                sa_dc.push(Scan {
+                    selectors: vec![make_sel(c)],
+                    first: 0,
+                    last: 0,
+                    high: 0,
+                    low: 1,
+                });
+            }
+            for c in 0..n_comp {
+                sa_dc.push(Scan {
+                    selectors: vec![make_sel(c)],
+                    first: 0,
+                    last: 0,
+                    high: 1,
+                    low: 0,
+                });
+            }
+            dc_candidates.push(sa_dc);
+        }
+        if n_comp == 3 && self.components.iter().map(|c| c.h * c.v).sum::<usize>() <= 10 {
+            dc_candidates.push(vec![Scan {
+                selectors: (0..n_comp).map(make_sel).collect(),
+                first: 0,
+                last: 0,
+                high: 0,
+                low: 0,
+            }]);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let (best_dc_scans, best_dc_bytes) = dc_candidates
+            .into_par_iter()
+            .enumerate()
+            .filter_map(|(i, scans)| Some((i, scans.clone(), encode_dc(&scans)?)))
+            .reduce_with(|a, b| {
+                if b.2.len() < a.2.len() || (b.2.len() == a.2.len() && b.0 < a.0) {
+                    b
+                } else {
+                    a
+                }
+            })
+            .map(|(_, s, b)| (s, b))?;
+        #[cfg(target_arch = "wasm32")]
+        let (best_dc_scans, best_dc_bytes) = {
+            let mut best: Option<(Vec<Scan>, Vec<u8>)> = None;
+            for scans in dc_candidates {
+                if let Some(bytes) = encode_dc(&scans) {
+                    if best.as_ref().is_none_or(|b| bytes.len() < b.1.len()) {
+                        best = Some((scans, bytes));
+                    }
+                }
+            }
+            best?
+        };
+
+        // 2. Luma AC scan scripts (2-band & 3-band spectral splits x Al=0,1,2,3).
+        let max_luma_ac = self.components[0]
+            .blocks()
+            .flat_map(|b| ZIGZAG[1..].iter().map(|&k| b[k].unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        let mut luma_scripts: Vec<Vec<Key>> = vec![
+            vec![(1, 63, 0, 0)],
+            vec![(1, 2, 0, 0), (3, 63, 0, 0)],
+        ];
+        if max_luma_ac >= 2 {
+            luma_scripts.extend([
+                vec![(1, 2, 0, 0), (3, 63, 0, 1), (3, 63, 1, 0)],
+                vec![(1, 5, 0, 0), (6, 63, 0, 1), (6, 63, 1, 0)],
+                vec![(1, 5, 0, 1), (6, 63, 0, 1), (1, 63, 1, 0)],
+                vec![(1, 2, 0, 0), (3, 14, 0, 1), (15, 63, 0, 1), (3, 63, 1, 0)],
+            ]);
+        }
+        if max_luma_ac >= 4 {
+            luma_scripts.extend([
+                vec![(1, 2, 0, 0), (3, 63, 0, 2), (3, 63, 2, 1), (3, 63, 1, 0)],
+                vec![
+                    (1, 5, 0, 2),
+                    (6, 63, 0, 2),
+                    (1, 63, 2, 1),
+                    (1, 63, 1, 0),
+                ],
+                vec![
+                    (1, 2, 0, 0),
+                    (3, 14, 0, 2),
+                    (15, 63, 0, 2),
+                    (3, 63, 2, 1),
+                    (3, 63, 1, 0),
+                ],
+            ]);
+        }
+        if max_luma_ac >= 8 {
+            luma_scripts.extend([
+                vec![
+                    (1, 2, 0, 0),
+                    (3, 63, 0, 3),
+                    (3, 63, 3, 2),
+                    (3, 63, 2, 1),
+                    (3, 63, 1, 0),
+                ],
+                vec![
+                    (1, 5, 0, 3),
+                    (6, 63, 0, 3),
+                    (1, 63, 3, 2),
+                    (1, 63, 2, 1),
+                    (1, 63, 1, 0),
+                ],
+            ]);
+        }
+
+        let (_best_y_keys, best_y_bytes) = select_best_ac(0, &luma_scripts)?;
+
+        // 3. Chroma AC scan scripts.
+        let chroma_scripts_for = |c: usize| -> Vec<Vec<Key>> {
+            let max_ac = self.components[c]
+                .blocks()
+                .flat_map(|b| ZIGZAG[1..].iter().map(|&k| b[k].unsigned_abs()))
+                .max()
+                .unwrap_or(0);
+            let mut scripts = vec![
+                vec![(1, 63, 0, 0)],
+                vec![(1, 2, 0, 0), (3, 63, 0, 0)],
+            ];
+            if max_ac >= 2 {
+                scripts.extend([
+                    vec![(1, 63, 0, 1), (1, 63, 1, 0)],
+                    vec![(1, 2, 0, 0), (3, 63, 0, 1), (3, 63, 1, 0)],
+                    vec![(1, 5, 0, 1), (6, 63, 0, 1), (1, 63, 1, 0)],
+                ]);
+            }
+            if max_ac >= 4 {
+                scripts.push(vec![
+                    (1, 2, 0, 0),
+                    (3, 63, 0, 2),
+                    (3, 63, 2, 1),
+                    (3, 63, 1, 0),
+                ]);
+            }
+            scripts
+        };
+
+        let mut output = self.header();
+        let mut chroma_captures = Vec::new();
+        let dc_has_sep_chroma = best_dc_scans
+            .iter()
+            .any(|s| s.selectors.len() == 1 && s.selectors[0].component != 0 && s.high == 0);
+
+        if n_comp == 3 {
+            let (cb_keys, cb_bytes) = select_best_ac(1, &chroma_scripts_for(1))?;
+            let (cr_keys, cr_bytes) = select_best_ac(2, &chroma_scripts_for(2))?;
+
+            let mut events = Vec::new();
+            if dc_has_sep_chroma {
+                for scan in &best_dc_scans {
+                    let cap = scan.selectors.len() == 1
+                        && scan.selectors[0].component != 0
+                        && scan.high == 0;
+                    self.write_scan(
+                        scan,
+                        &mut output,
+                        &mut events,
+                        None,
+                        cap.then_some(&mut chroma_captures),
+                        None,
+                    )?;
+                }
+            } else {
+                output.extend_from_slice(&best_dc_bytes);
+            }
+            output.extend_from_slice(&best_y_bytes);
+
+            if cb_keys == cr_keys {
+                for &(first, last, high, low) in &cb_keys {
+                    let scan = ac_scan(1, first, last, high, low);
+                    self.write_scan(&scan, &mut output, &mut events, None, Some(&mut chroma_captures), None)?;
+                }
+                for &(first, last, high, low) in &cr_keys {
+                    let scan = ac_scan(2, first, last, high, low);
+                    self.write_scan(&scan, &mut output, &mut events, None, Some(&mut chroma_captures), None)?;
+                }
+            } else {
+                output.extend_from_slice(&cb_bytes);
+                output.extend_from_slice(&cr_bytes);
+            }
+            output.extend_from_slice(&[0xff, 0xd9]);
+
+            if !chroma_captures.is_empty() {
+                output = share_chroma_tables(output, &chroma_captures, 0b1100_1100);
+            }
+            Some(output)
+        } else {
+            output.extend_from_slice(&best_dc_bytes);
+            output.extend_from_slice(&best_y_bytes);
+            output.extend_from_slice(&[0xff, 0xd9]);
+            Some(output)
+        }
+    }
+
     fn header(&self) -> Vec<u8> {
         let mut output = Vec::with_capacity(self.input.len());
         output.extend_from_slice(&[0xff, 0xd8]);
