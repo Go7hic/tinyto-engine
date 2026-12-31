@@ -11,20 +11,33 @@ impl Matrices {
         Self([None, None, None])
     }
 
-    pub(super) fn tuned(bias: i8, chroma: u8, balance: [i16; 2]) -> Self {
+    pub(super) fn tuned(bias: i8, chroma: u8, balance: [i16; 2], flatten_b: bool) -> Self {
         let [luma_low, chroma_low] = balance.map(|value| f32::from(value) * 0.01);
         let mut matrices = Self::new();
 
-        if bias == 0 && chroma == 100 && luma_low == 0.0 && chroma_low == 0.0 {
+        if bias == 0 && chroma == 100 && luma_low == 0.0 && chroma_low == 0.0 && !flatten_b {
             return matrices;
         }
         for kind in [Kind::Dct8, Kind::Dct16, Kind::Dct32] {
             let basis = default_bands(kind);
             let table = std::array::from_fn(|c| {
+                // Rebalance DCT16/DCT32 X and B base weights relative to Y (ISO library tables
+                // make DCT16/32 X and B ~2x weaker relative to Y than DCT8).
+                let kind_chroma_boost = if flatten_b && c != 1 {
+                    match (kind, c) {
+                        (Kind::Dct16, 0) => 1.25,
+                        (Kind::Dct16, 2) => 1.35,
+                        (Kind::Dct32, 0) => 1.30,
+                        (Kind::Dct32, 2) => 1.30,
+                        _ => 1.0,
+                    }
+                } else {
+                    1.0
+                };
                 let scale = if c == 1 {
                     1.0
                 } else {
-                    f32::from(chroma) * 0.01
+                    f32::from(chroma) * 0.01 * kind_chroma_boost
                 };
                 let low = if c == 1 { luma_low } else { chroma_low };
                 let mut previous = low.exp2();
@@ -37,7 +50,14 @@ impl Matrices {
                     } else {
                         (low * (1.0 - radius).powi(3)).exp2()
                     };
-                    let ratio = multiplier(delta) * shape / previous;
+                    // Soften the steep ISO library B-channel high-frequency cliff so mid-freq
+                    // blue-yellow structure retains SSIM/PSNR without over-coding low-freq B.
+                    let base_mult = if c == 2 && flatten_b {
+                        multiplier(delta).powf(0.58)
+                    } else {
+                        multiplier(delta)
+                    };
+                    let ratio = base_mult * shape / previous;
                     let delta = if ratio >= 1.0 {
                         ratio - 1.0
                     } else {

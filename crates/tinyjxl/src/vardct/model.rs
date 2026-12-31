@@ -241,6 +241,92 @@ pub(super) fn ac_models(
         counts = kept_counts;
     }
 
+    // One K-means-style cross-entropy reassignment pass over active contexts to refine
+    // cluster membership after agglomerative merging.
+    let k_final = counts.len();
+    if k_final > 1 {
+        let mut cluster_pops = vec![Population::EMPTY; k_final];
+        for (ctx, &pop) in populations.iter().enumerate() {
+            if pop.total != 0 {
+                cluster_pops[map[ctx]] = cluster_pops[map[ctx]].plus(pop);
+            }
+        }
+        let log_probs: Vec<[f64; BINS]> = cluster_pops
+            .iter()
+            .map(|pop| {
+                let denom = f64::from(pop.total) + 0.5 * BINS as f64;
+                std::array::from_fn(|b| (denom / (f64::from(pop.bins[b]) + 0.5)).log2())
+            })
+            .collect();
+        let mut changed = false;
+        for (ctx, &pop) in populations.iter().enumerate() {
+            if pop.total == 0 {
+                continue;
+            }
+            let cur = map[ctx];
+            let mut best_c = cur;
+            let mut best_score = f64::INFINITY;
+            for (c, lp) in log_probs.iter().enumerate() {
+                let mut score = 0.0f64;
+                for b in 0..BINS {
+                    let n = pop.bins[b];
+                    if n != 0 {
+                        score += f64::from(n) * lp[b];
+                    }
+                }
+                if score < best_score {
+                    best_score = score;
+                    best_c = c;
+                }
+            }
+            if best_c != cur {
+                map[ctx] = best_c;
+                changed = true;
+            }
+        }
+        if changed {
+            let mut new_counts: Vec<Vec<u32>> = vec![Vec::new(); k_final];
+            for &(context, value) in groups.iter().flatten() {
+                let c = &mut new_counts[map[context]];
+                let v = usize::from(value);
+                if v >= c.len() {
+                    c.resize(v + 1, 0);
+                }
+                c[v] += 1;
+            }
+            let mut dense = vec![0usize; k_final];
+            let mut kept = Vec::with_capacity(k_final);
+            for (old, c) in new_counts.into_iter().enumerate() {
+                if !c.is_empty() {
+                    dense[old] = kept.len();
+                    kept.push(c);
+                }
+            }
+            for (ctx, entry) in map.iter_mut().enumerate() {
+                if populations[ctx].total != 0 {
+                    *entry = dense[*entry];
+                }
+            }
+            counts = kept;
+        }
+    }
+
+    // Fill unused contexts with the previous active context's cluster so MTF + RLE
+    // encodes long empty spans as zero-delta runs.
+    let first_active = populations
+        .iter()
+        .enumerate()
+        .find_map(|(ctx, pop)| (pop.total != 0).then_some(map[ctx]))
+        .unwrap_or(0);
+    let mut prev = first_active;
+    for (ctx, entry) in map.iter_mut().enumerate() {
+        if populations[ctx].total != 0 {
+            prev = *entry;
+        } else {
+            *entry = prev;
+        }
+    }
+
     // Canonicalize cluster IDs in order of first appearance in map for compact MTF coding.
     let mut order = vec![usize::MAX; counts.len()];
     let mut next_id = 0usize;
