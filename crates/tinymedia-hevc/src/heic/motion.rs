@@ -77,7 +77,11 @@ const CHROMA: [[i32; 4]; 7] = [
 ];
 
 #[cfg(r326_luma_cache)]
-include!("horizontal_luma.rs");
+mod horizontal_luma;
+#[cfg(r326_luma_cache)]
+use horizontal_luma::*;
+#[cfg(r326_luma_cache)]
+pub(super) use horizontal_luma::HorizontalLumaCache;
 
 /// Bilinear samples used to rank motion candidates at a coded picture edge.
 #[derive(Clone, Copy)]
@@ -1887,5 +1891,4 @@ mod tests {
 }
 
 #[cfg(all(target_arch = "aarch64", r200_interpolation))]
-#[path = "interpolation_neon.rs"]
 mod interpolation_neon;
